@@ -74,6 +74,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     public static final String EXTRA_OPEN_INPUTS = "luma.extra.OPEN_INPUTS";
 
     private static volatile QuickSettingsOverlayService sInstance;
+    static volatile boolean sKeyCaptureActive = false;
     private static Dialog sFallbackDialog;
     private static int sLastNavDir = 1;
     private static long sLastNavMs = 0L;
@@ -94,6 +95,8 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     private boolean capturingSnapshot;
     private boolean dismissing;
     private long lastToggleMs;
+    private int lastMappedKeyCode = -1;
+    private long lastMappedKeyMs = 0L;
     private String currentForegroundPackage = "com.lumahome.launcher";
     private String lastSnapshotPackage = "";
     private UiSoundEngine sfx;
@@ -150,6 +153,15 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                     }
                     android.util.Log.i(TAG, "Received global TCL key broadcast (code=" + code + ") over pkg=" + currentForegroundPackage);
                     toggleOverlay();
+                } else if (!sKeyCaptureActive && !overlayShowing) {
+                    if (store == null) store = new LauncherStore(QuickSettingsOverlayService.this);
+                    if (RemoteKeyMapper.isGlobalEnabled(store)) {
+                        String mapped = RemoteKeyMapper.getMapping(store, code);
+                        if (!mapped.isEmpty()) {
+                            android.util.Log.i(TAG, "Global TCL mapped key (code=" + code + ") -> " + mapped);
+                            executeMappedAction(code, mapped);
+                        }
+                    }
                 }
             } else if ("android.media.VOLUME_CHANGED_ACTION".equals(action)
                     || "luma.intent.action.SHOW_VOLUME_HUD".equals(action)) {
@@ -623,6 +635,20 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                 }
                 return true;
             }
+            if (!overlayShowing && !sKeyCaptureActive) {
+                if (store == null) store = new LauncherStore(this);
+                if (RemoteKeyMapper.isGlobalEnabled(store)) {
+                    String mapped = RemoteKeyMapper.getMapping(store, code);
+                    if (!mapped.isEmpty()) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) return true;
+                        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                            android.util.Log.i(TAG, "Global mapped key intercepted (code=" + code + ") -> " + mapped);
+                            executeMappedAction(code, mapped);
+                        }
+                        return true;
+                    }
+                }
+            }
             return false;
         }
 
@@ -651,6 +677,50 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             return true;
         }
         return true;
+    }
+
+    private void executeMappedAction(int keyCode, String mapped) {
+        if (mapped == null || mapped.isEmpty()) return;
+        long now = android.os.SystemClock.uptimeMillis();
+        if (keyCode == lastMappedKeyCode && (now - lastMappedKeyMs) < 420L) {
+            return;
+        }
+        lastMappedKeyCode = keyCode;
+        lastMappedKeyMs = now;
+        if (store == null) store = new LauncherStore(this);
+        if (RemoteKeyMapper.ACTION_QUICK_SETTINGS.equals(mapped)) {
+            toggleOverlay();
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_TOGGLE_DIM.equals(mapped)) {
+            int cur = store.number("qs_brightness", 100);
+            int night = Math.max(15, Math.min(65, store.number("qs_brightness_night", 45)));
+            int target = cur > 55 ? night : 100;
+            applyScreenBrightness(this, store, target, true);
+            if (sfx != null) sfx.playSelectAtPan(0.5f);
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_TOGGLE_SOUNDS.equals(mapped)) {
+            boolean cur = store.flag("ui_sounds_enabled", true);
+            store.setFlag("ui_sounds_enabled", !cur);
+            if (!cur && sfx != null) sfx.playSelectAtPan(0.5f);
+            return;
+        }
+        if (mapped.startsWith(RemoteKeyMapper.ACTION_APP_PREFIX)) {
+            String pkg = mapped.substring(RemoteKeyMapper.ACTION_APP_PREFIX.length());
+            if (sfx != null) sfx.playSelectAtPan(0.5f);
+            RemoteKeyMapper.launchMappedApp(this, pkg);
+            return;
+        }
+        // Route Home / All Apps / Luma Settings / Screensaver / Inputs / Cycle Scene to MainActivity
+        try {
+            Intent i = new Intent(this, MainActivity.class);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            i.putExtra(RemoteKeyMapper.EXTRA_RUN_MAPPED_ACTION, mapped);
+            startActivity(i);
+        } catch (Exception e) {
+            android.util.Log.w(TAG, "Failed executing mapped action: " + mapped, e);
+        }
     }
 
     public void toggleOverlay() {

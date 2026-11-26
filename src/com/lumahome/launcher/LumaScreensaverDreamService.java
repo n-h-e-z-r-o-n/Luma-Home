@@ -88,6 +88,31 @@ public class LumaScreensaverDreamService extends DreamService {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 
+    private Typeface resolveClockTypeface() {
+        String style = store != null ? store.value("clock_style", "modern") : "modern";
+        if ("editorial".equals(style)) return Typeface.SERIF;
+        if ("condensed".equals(style)) return Typeface.create("sans-serif-condensed", Typeface.BOLD);
+        if ("mono".equals(style)) return Typeface.MONOSPACE;
+        if ("thin".equals(style)) return Typeface.create("sans-serif-light", Typeface.NORMAL);
+        return mediumFont != null ? mediumFont : Typeface.create("sans-serif-medium", Typeface.NORMAL);
+    }
+
+    private android.graphics.ColorMatrixColorFilter resolvePhotoColorFilter(int accentColor) {
+        if (store == null) return null;
+        String grade = store.value("screensaver_photo_grade", "match");
+        if ("none".equals(grade)) return null;
+        String effStyle;
+        int effInt;
+        if ("match".equals(grade)) {
+            effStyle = store.value("background_treatment", "none");
+            effInt = store.number("dimming", 0);
+        } else {
+            effStyle = grade;
+            effInt = 75;
+        }
+        return TreatmentColorFilters.build(effStyle, effInt, accentColor);
+    }
+
     private String greetingText() {
         int hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         if (hour < 5) return "Quiet night";
@@ -126,7 +151,7 @@ public class LumaScreensaverDreamService extends DreamService {
             time.setFormat24Hour("H:mm");
             time.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(110));
             time.setTextColor(0xEEFFFFFF);
-            time.setTypeface(mediumFont);
+            time.setTypeface(resolveClockTypeface());
             time.setIncludeFontPadding(false);
             box.addView(time, new LinearLayout.LayoutParams(-2, -2));
 
@@ -137,6 +162,19 @@ public class LumaScreensaverDreamService extends DreamService {
             date.setTextColor(0x99FFFFFF);
             date.setTypeface(mediumFont);
             box.addView(date, new LinearLayout.LayoutParams(-2, -2));
+
+            String cachedWeather = store.flag("screensaver_show_weather", true)
+                    ? store.value("weather_cached_badge", "") : "";
+            if (!cachedWeather.isEmpty()) {
+                TextView wx = new TextView(this);
+                wx.setText(cachedWeather);
+                wx.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(15));
+                wx.setTextColor(0xBBFFFFFF);
+                wx.setTypeface(mediumFont);
+                LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(-2, -2);
+                wp.topMargin = dp(8);
+                box.addView(wx, wp);
+            }
 
             TextView hint = new TextView(this);
             hint.setText("Press any button to wake");
@@ -373,7 +411,7 @@ public class LumaScreensaverDreamService extends DreamService {
         time.setFormat24Hour("H:mm");
         time.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(centerClock ? 80 : 56));
         time.setTextColor(0xF8FFFFFF);
-        time.setTypeface(mediumFont);
+        time.setTypeface(resolveClockTypeface());
         time.setIncludeFontPadding(false);
         time.setShadowLayer(dp(5), 0, dp(2), 0xB0000000);
         glassCard.addView(time, new LinearLayout.LayoutParams(-2, -2));
@@ -386,6 +424,20 @@ public class LumaScreensaverDreamService extends DreamService {
         date.setTypeface(mediumFont);
         date.setShadowLayer(dp(3), 0, dp(1), 0x90000000);
         glassCard.addView(date, new LinearLayout.LayoutParams(-2, -2));
+
+        String cachedWeather = store.flag("screensaver_show_weather", true)
+                ? store.value("weather_cached_badge", "") : "";
+        if (!cachedWeather.isEmpty()) {
+            TextView wx = new TextView(this);
+            wx.setText(cachedWeather);
+            wx.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(centerClock ? 16 : 13));
+            wx.setTextColor(0xD8FFFFFF);
+            wx.setTypeface(mediumFont);
+            wx.setShadowLayer(dp(3), 0, dp(1), 0x90000000);
+            LinearLayout.LayoutParams wp = new LinearLayout.LayoutParams(-2, -2);
+            wp.topMargin = dp(6);
+            glassCard.addView(wx, wp);
+        }
 
         if (!"hidden".equals(clockPos)) {
             int grav = centerClock ? Gravity.CENTER
@@ -428,6 +480,7 @@ public class LumaScreensaverDreamService extends DreamService {
                     Bitmap bmp = BitmapFactory.decodeFile(photoPath, opts);
                     if (bmp != null) {
                         iv.setImageBitmap(bmp);
+                        iv.setColorFilter(resolvePhotoColorFilter(ssAccent[0]));
                     }
                 } catch (Exception | OutOfMemoryError e) {
                     android.util.Log.w(TAG, "Failed to decode screensaver photo: " + e.getMessage());

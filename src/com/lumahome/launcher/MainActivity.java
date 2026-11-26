@@ -387,6 +387,10 @@ public final class MainActivity extends Activity {
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if(event!=null && handleRemoteSettingsKey(event))return true;
+        if(event!=null && (activeBlade==null || !activeBlade.isShowing())
+                && (idleClockDialog==null || !idleClockDialog.isShowing())
+                && !QuickSettingsOverlayService.sKeyCaptureActive
+                && handleMappedRemoteKey(event)) return true;
         if(event!=null) noteNavKey(event.getKeyCode(),event);
         resetIdleTimer();
         if(muteSystem()) {
@@ -499,6 +503,90 @@ public final class MainActivity extends Activity {
         }
         return true;
     }
+    private boolean handleMappedRemoteKey(KeyEvent event) {
+        if (store == null || event == null) return false;
+        int code = event.getKeyCode();
+        if (RemoteKeyMapper.isProtectedKey(code)) return false;
+        String mapped = RemoteKeyMapper.getMapping(store, code);
+        if (mapped.isEmpty()) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+            return true;
+        }
+        if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+            executeMappedRemoteAction(mapped);
+            return true;
+        }
+        return true;
+    }
+    private void executeMappedRemoteAction(String mapped) {
+        if (destroyed || mapped == null || mapped.isEmpty()) return;
+        dismissIdleClock();
+        closeBlade();
+        if (RemoteKeyMapper.ACTION_HOME.equals(mapped)) {
+            if (drawer) switchLauncherPage(false);
+            toast("Luma Home");
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_ALL_APPS.equals(mapped)) {
+            switchLauncherPage(!drawer);
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_QUICK_SETTINGS.equals(mapped)) {
+            QuickSettingsOverlayService.showOrToggle(this);
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_LUMA_SETTINGS.equals(mapped)) {
+            lumaSettingsMenu();
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_SCREENSAVER.equals(mapped)) {
+            showIdleClock();
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_INPUTS.equals(mapped)) {
+            inputMenu();
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_TOGGLE_DIM.equals(mapped)) {
+            int cur = store.number("dimming", 0);
+            int next = cur > 0 ? 0 : 45;
+            store.setNumber("dimming", next);
+            if (next > 0 && "none".equals(backgroundTreatment())) store.set("background_treatment", "dim");
+            updateBackgroundInPlace();
+            toast(next > 0 ? "Night dimmer On (" + next + "%)" : "Night dimmer Off");
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_TOGGLE_SOUNDS.equals(mapped)) {
+            boolean next = !store.flag("ui_sounds_enabled", true);
+            store.setFlag("ui_sounds_enabled", next);
+            syncSystemSoundMuting();
+            toast(next ? "UI sounds On" : "UI sounds Muted");
+            return;
+        }
+        if (RemoteKeyMapper.ACTION_CYCLE_SCENE.equals(mapped)) {
+            List<String> cycle = new ArrayList<>();
+            cycle.add("daylight");
+            cycle.add("cinema");
+            cycle.add("study");
+            cycle.add("cyber");
+            for (BackupPresetManager.Preset p : BackupPresetManager.listPresets(store)) {
+                cycle.add("preset:" + p.id);
+            }
+            String cur = store.value("active_scene", "");
+            int idx = cycle.indexOf(cur);
+            String nextId = cycle.get((idx + 1) % cycle.size());
+            if (applyScene(nextId, true)) {
+                toast("Scene: " + sceneDisplayName(nextId));
+            }
+            return;
+        }
+        if (mapped.startsWith(RemoteKeyMapper.ACTION_APP_PREFIX)) {
+            String pkg = mapped.substring(RemoteKeyMapper.ACTION_APP_PREFIX.length());
+            if (!RemoteKeyMapper.launchMappedApp(this, pkg)) {
+                toast("App unavailable");
+            }
+        }
+    }
     @Override public void onBackPressed() {
         if(heroVideo!=null){if(sfx!=null)sfx.playBack();stopHeroVideo();return;}
         if(!drawer&&header!=null&&header.hasFocus()&&!appViews.isEmpty()){if(sfx!=null)sfx.playBack();heroWantsFocus=false;appViews.get(0).requestFocus();return;}
@@ -582,6 +670,13 @@ public final class MainActivity extends Activity {
             intent.removeExtra("luma.extra.TOGGLE_QUICK_SETTINGS");
             handler.postDelayed(() -> QuickSettingsOverlayService.showOrToggle(this), 140);
         }
+        if (intent.hasExtra(RemoteKeyMapper.EXTRA_RUN_MAPPED_ACTION)) {
+            String mapped = intent.getStringExtra(RemoteKeyMapper.EXTRA_RUN_MAPPED_ACTION);
+            intent.removeExtra(RemoteKeyMapper.EXTRA_RUN_MAPPED_ACTION);
+            if (mapped != null && !mapped.isEmpty()) {
+                handler.postDelayed(() -> executeMappedRemoteAction(mapped), 140);
+            }
+        }
         if (intent.hasExtra("open_page")) {
             String p = intent.getStringExtra("open_page");
             if ("all_apps".equals(p) || "drawer".equals(p)) {
@@ -600,6 +695,12 @@ public final class MainActivity extends Activity {
                 handler.postDelayed(() -> appIconsMenu(this::closeBlade), 350);
             } else if ("accessibility".equals(b)) {
                 handler.postDelayed(() -> showAccessibilityDisclosureBlade(this::closeBlade), 350);
+            } else if ("key_mapping".equals(b)) {
+                handler.postDelayed(() -> remoteKeyMappingMenu(this::closeBlade), 350);
+            } else if ("backup".equals(b)) {
+                handler.postDelayed(() -> backupRestoreMenu(this::closeBlade), 350);
+            } else if ("screensaver".equals(b)) {
+                handler.postDelayed(() -> screensaverMenu(this::closeBlade), 350);
             }
         }
         if (!intent.hasExtra("apps")) return;
@@ -3255,256 +3356,7 @@ public final class MainActivity extends Activity {
         } catch(Throwable ignored) { return null; }
     }
     private android.graphics.ColorMatrixColorFilter buildTreatmentColorFilter(String style, int intensity) {
-        if(intensity<=0 || style==null) return null;
-        float f=Math.max(0f,Math.min(1f,intensity/100f));
-        if("noir".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-f);
-            float c=1f+0.18f*f;
-            float t=(-0.5f*c+0.5f)*255f-10f*f;
-            android.graphics.ColorMatrix contrastM=new android.graphics.ColorMatrix(new float[]{
-                    c,0,0,0,t,
-                    0,c,0,0,t,
-                    0,0,c,0,t,
-                    0,0,0,1,0
-            });
-            cm.postConcat(contrastM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("editorial".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.58f*f);
-            float c=1f-0.12f*f;
-            float lift=9f*f;
-            float lum=1f-0.07f*f;
-            android.graphics.ColorMatrix matteM=new android.graphics.ColorMatrix(new float[]{
-                    c*lum,0,0,0,lift,
-                    0,c*lum,0,0,lift,
-                    0,0,c*lum,0,lift,
-                    0,0,0,1,0
-            });
-            cm.postConcat(matteM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("midnight".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.42f*f);
-            android.graphics.ColorMatrix coolM=new android.graphics.ColorMatrix(new float[]{
-                    1f-0.36f*f,0,0,0,-8f*f,
-                    0,1f-0.21f*f,0,0,-4f*f,
-                    0,0,1f-0.02f*f,0,8f*f,
-                    0,0,0,1,0
-            });
-            cm.postConcat(coolM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("amber".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.14f*f);
-            android.graphics.ColorMatrix warmM=new android.graphics.ColorMatrix(new float[]{
-                    1f+0.12f*f,0,0,0,8f*f,
-                    0,1f-0.02f*f,0,0,3f*f,
-                    0,0,1f-0.32f*f,0,-8f*f,
-                    0,0,0,1,0
-            });
-            cm.postConcat(warmM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("emerald".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.32f*f);
-            android.graphics.ColorMatrix emM=new android.graphics.ColorMatrix(new float[]{
-                    1f-0.28f*f,0,0,0,-6f*f,
-                    0,1f-0.04f*f,0,0,4f*f,
-                    0,0,1f-0.09f*f,0,2f*f,
-                    0,0,0,1,0
-            });
-            cm.postConcat(emM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("duotone".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.92f*f);
-            int acc=accent();
-            float ar=((acc>>16)&0xFF)/255f, ag=((acc>>8)&0xFF)/255f, ab=(acc&0xFF)/255f;
-            float maxC=Math.max(0.25f,Math.max(ar,Math.max(ag,ab)));
-            float nr=0.60f+0.45f*(ar/maxC), ng=0.60f+0.45f*(ag/maxC), nb=0.60f+0.45f*(ab/maxC);
-            float mr=1f+(nr-1f)*f, mg=1f+(ng-1f)*f, mb=1f+(nb-1f)*f;
-            float shift=-8f*f;
-            android.graphics.ColorMatrix duoM=new android.graphics.ColorMatrix(new float[]{
-                    mr,0,0,0,shift,
-                    0,mg,0,0,shift,
-                    0,0,mb,0,shift,
-                    0,0,0,1,0
-            });
-            cm.postConcat(duoM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("teal_orange".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f+0.12f*f);
-            android.graphics.ColorMatrix toM=new android.graphics.ColorMatrix(new float[]{
-                    1f+0.14f*f, 0.04f*f,    -0.08f*f,   0,  4f*f,
-                    -0.04f*f,   1f+0.02f*f,  0.04f*f,   0,  1f*f,
-                    -0.12f*f,   0.08f*f,    1f+0.06f*f, 0,  10f*f,
-                    0,          0,           0,         1,  0
-            });
-            cm.postConcat(toM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("kodachrome".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f+0.26f*f);
-            float c=1f+0.14f*f;
-            float off=(-0.5f*c+0.5f)*255f;
-            android.graphics.ColorMatrix kdM=new android.graphics.ColorMatrix(new float[]{
-                    c*(1f+0.09f*f), 0,              0,              0, off+6f*f,
-                    0,              c*(1f+0.01f*f), 0,              0, off+1f*f,
-                    0,              0,              c*(1f-0.14f*f), 0, off-6f*f,
-                    0,              0,              0,              1, 0
-            });
-            cm.postConcat(kdM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("polaroid".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.28f*f);
-            float c=1f-0.16f*f;
-            android.graphics.ColorMatrix polM=new android.graphics.ColorMatrix(new float[]{
-                    c*(1f+0.06f*f), 0,              0,              0, 22f*f,
-                    0,              c*(1f+0.03f*f), 0,              0, 19f*f,
-                    0,              0,              c*(1f-0.08f*f), 0, 14f*f,
-                    0,              0,              0,              1, 0
-            });
-            cm.postConcat(polM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("sepia".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-f);
-            android.graphics.ColorMatrix sepM=new android.graphics.ColorMatrix(new float[]{
-                    1f+0.12f*f, 0,              0,              0,  10f*f,
-                    0,          1f-0.04f*f,     0,              0,  2f*f,
-                    0,          0,              1f-0.34f*f,     0, -10f*f,
-                    0,          0,              0,              1,  0
-            });
-            cm.postConcat(sepM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("cyber_neon".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f+0.36f*f);
-            float c=1f+0.20f*f;
-            float off=(-0.5f*c+0.5f)*255f-10f*f;
-            android.graphics.ColorMatrix cyM=new android.graphics.ColorMatrix(new float[]{
-                    c*(1f+0.08f*f), -0.06f*f,        0.10f*f,       0, off+4f*f,
-                    -0.05f*f,        c*(1f-0.12f*f), 0.08f*f,       0, off-4f*f,
-                    0.08f*f,         0.06f*f,        c*(1f+0.16f*f),0, off+12f*f,
-                    0,               0,              0,             1, 0
-            });
-            cm.postConcat(cyM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("bleach_bypass".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.68f*f);
-            float c=1f+0.32f*f;
-            float off=(-0.5f*c+0.5f)*255f-8f*f;
-            android.graphics.ColorMatrix bbM=new android.graphics.ColorMatrix(new float[]{
-                    c, 0, 0, 0, off,
-                    0, c, 0, 0, off,
-                    0, 0, c*(1f+0.04f*f), 0, off+2f*f,
-                    0, 0, 0, 1, 0
-            });
-            cm.postConcat(bbM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("velvia".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f+0.52f*f);
-            float c=1f+0.14f*f;
-            float off=(-0.5f*c+0.5f)*255f-4f*f;
-            android.graphics.ColorMatrix velM=new android.graphics.ColorMatrix(new float[]{
-                    c, 0, 0, 0, off,
-                    0, c*(1f+0.04f*f), 0, 0, off,
-                    0, 0, c*(1f+0.06f*f), 0, off,
-                    0, 0, 0, 1, 0
-            });
-            cm.postConcat(velM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("vintage_fade".equals(style)) {
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-0.36f*f);
-            float c=1f-0.20f*f;
-            android.graphics.ColorMatrix vfM=new android.graphics.ColorMatrix(new float[]{
-                    c*(1f+0.10f*f), 0.04f*f,        0,              0, 26f*f,
-                    0,              c*(1f+0.02f*f), 0,              0, 18f*f,
-                    0,              0,              c*(1f-0.16f*f), 0, 10f*f,
-                    0,              0,              0,              1, 0
-            });
-            cm.postConcat(vfM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("negative".equals(style)) {
-            // Optical color negative: avoids muddy 50% grey collapse by keeping true inversion
-            // while scaling darkroom contrast, saturation & backlit ceiling smoothly with intensity.
-            float negScale=-(0.66f+0.24f*f);
-            float ceil=190f+42f*f;
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix(new float[]{
-                    negScale, 0,        0,        0, ceil,
-                    0,        negScale, 0,        0, ceil,
-                    0,        0,        negScale, 0, ceil,
-                    0,        0,        0,        1, 0
-            });
-            android.graphics.ColorMatrix sat=new android.graphics.ColorMatrix();
-            sat.setSaturation(0.88f+0.26f*f);
-            cm.postConcat(sat);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("mono_negative".equals(style)) {
-            // Silver-halide darkroom X-ray / contact-sheet negative
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(0f);
-            float negScale=-(0.64f+0.28f*f);
-            float ceil=186f+44f*f;
-            android.graphics.ColorMatrix inv=new android.graphics.ColorMatrix(new float[]{
-                    negScale, 0,        0,        0, ceil-4f,
-                    0,        negScale, 0,        0, ceil-1f,
-                    0,        0,        negScale, 0, ceil+6f,
-                    0,        0,        0,        1, 0
-            });
-            cm.postConcat(inv);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("cyanotype".equals(style)) {
-            // Prussian-blue darkroom blueprint print
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
-            cm.setSaturation(1f-f);
-            android.graphics.ColorMatrix cyM=new android.graphics.ColorMatrix(new float[]{
-                    1f-0.76f*f, 0,          0,          0, -10f*f,
-                    0,          1f-0.36f*f, 0,          0,  2f*f,
-                    0,          0,          1f+0.12f*f, 0,  26f*f,
-                    0,          0,          0,          1,  0
-            });
-            cm.postConcat(cyM);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        if("infrared".equals(style)) {
-            // Kodak Aerochrome surreal crimson-magenta & cobalt false-color infrared swap
-            float k=1f-f;
-            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix(new float[]{
-                    k+0.15f*f,  0.95f*f,   -0.12f*f,  0,  8f*f,
-                    0.18f*f,    k+0.08f*f,  0.65f*f,  0, -8f*f,
-                    0.55f*f,   -0.18f*f,    k+0.62f*f,0,  6f*f,
-                    0,          0,          0,        1,  0
-            });
-            android.graphics.ColorMatrix sat=new android.graphics.ColorMatrix();
-            sat.setSaturation(1f+0.20f*f);
-            cm.postConcat(sat);
-            return new android.graphics.ColorMatrixColorFilter(cm);
-        }
-        return null;
+        return TreatmentColorFilters.build(style, intensity, accent());
     }
     private Drawable buildTreatmentDrawable(String style,int intensity,int width,int height) {
         if("none".equals(style) || intensity<=0) return new ColorDrawable(Color.TRANSPARENT);
@@ -7623,7 +7475,8 @@ public final class MainActivity extends Activity {
         String recState=store.flag("recommendations_master")?recommendationSizeName(recommendationSize()):"Off";
 
         add(labels,actions,"§QUICK PRESETS",null);
-        add(labels,actions,"@sparkles|Living-room scenes\n"+sceneSummary(),()->scenesMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@sparkles|Living-room scenes & presets\n"+sceneSummary(),()->scenesMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@settings|Backup & restore\n"+backupSummary(),()->backupRestoreMenu(this::lumaSettingsMenu));
 
         add(labels,actions,"§HOME SCREEN SECTION",null);
         add(labels,actions,"@home|Home layout & content\n"+homeLayoutSummary(),()->homeLayoutMenu(this::lumaSettingsMenu));
@@ -7653,6 +7506,7 @@ public final class MainActivity extends Activity {
 
         add(labels,actions,"§EXPERIENCE & OVERLAYS",null);
         add(labels,actions,"@settings|Quick Settings\n"+quickSettingsSummary(),()->quickSettingsMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@settings|Remote key mapping\n"+remoteKeyMapSummary(),()->remoteKeyMappingMenu(this::lumaSettingsMenu));
         add(labels,actions,"@sound|UI sounds\n"+(sfx!=null?sfx.summary():"On"),()->soundMenu(this::lumaSettingsMenu));
         add(labels,actions,"@clock|Idle screensaver\n"+screensaverSummary(),()->screensaverMenu(this::lumaSettingsMenu));
 
@@ -7698,13 +7552,16 @@ public final class MainActivity extends Activity {
         if("study".equals(id)) return "Warm Study";
         if("cyber".equals(id)) return "Liquid Cyber";
         if("custom".equals(id)) return "Saved Look";
+        if(id!=null && id.startsWith("preset:")) return BackupPresetManager.presetNameForId(store, id.substring("preset:".length()));
         return "Custom";
     }
     private String sceneSummary() {
         String cur=store.value("active_scene","");
         String base=cur.isEmpty()?"Custom":sceneDisplayName(cur);
-        if(store.flag("scene_auto_day_night",false)) return base+" · Auto";
-        return base;
+        int customCount=BackupPresetManager.listPresets(store).size();
+        String suffix=customCount>0?(" · "+customCount+" preset"+(customCount==1?"":"s")):"";
+        if(store.flag("scene_auto_day_night",false)) return base+suffix+" · Auto";
+        return base+suffix;
     }
     private void saveCustomSceneSnapshot() {
         for(String k:SCENE_STR_KEYS) {
@@ -7822,10 +7679,13 @@ public final class MainActivity extends Activity {
             for(String k:SCENE_BOOL_KEYS) {
                 if(store.prefs.contains("scene_custom.b."+k)) store.setFlag(k,store.flag("scene_custom.b."+k,false));
             }
+        } else if(id.startsWith("preset:")) {
+            String applied=BackupPresetManager.applyPreset(store,id.substring("preset:".length()));
+            if(applied==null) return false;
         } else {
             return false;
         }
-        if(!"custom".equals(id)) {
+        if(!"custom".equals(id) && !id.startsWith("preset:")) {
             copyHomeIconsToAllApps();
             copyHomeFocusToAllApps();
             copyHomeGlowToAllApps();
@@ -7833,8 +7693,10 @@ public final class MainActivity extends Activity {
         store.set("active_scene",id);
         IconStylingEngine.clearCache();
         resetWallpaperSlideshowTimer();
+        resetIdleTimer();
         syncSystemSoundMuting();
         if(updateUi && root!=null) {
+            refreshGlassSurfaces();
             refreshWallpaperPalette();
             updateBackgroundInPlace();
             rebuildContentInPlace();
@@ -7853,10 +7715,25 @@ public final class MainActivity extends Activity {
         }
         return false;
     }
+    private void applyFullUiRefresh() {
+        IconStylingEngine.clearCache();
+        refreshApps();
+        resetWallpaperSlideshowTimer();
+        resetIdleTimer();
+        syncSystemSoundMuting();
+        if(root!=null) {
+            refreshGlassSurfaces();
+            refreshWallpaperPalette();
+            updateBackgroundInPlace();
+            rebuildContentInPlace();
+            updateWorkspaceAndMenuSurfaces();
+        }
+    }
     private void scenesMenu(Runnable back) {
         String cur=store.value("active_scene","");
         boolean hasCustom=store.flag("scene_custom_saved",false);
         boolean autoShift=store.flag("scene_auto_day_night",false);
+        List<BackupPresetManager.Preset> savedPresets=BackupPresetManager.listPresets(store);
         List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
         add(labels,actions,"§ONE-TAP AMBIENCE PROFILES",null);
         String[][] presets={
@@ -7875,22 +7752,33 @@ public final class MainActivity extends Activity {
                 scenesMenu(back);
             });
         }
-        add(labels,actions,"§YOUR CUSTOM SNAPSHOT",null);
-        if(hasCustom) {
-            boolean act="custom".equals(cur);
-            add(labels,actions,(act?"✓ ":"○ ")+"Saved Look · Restore your personal snapshot",()->{
-                if(applyScene("custom",true)) {
-                    toast("Restored your saved look");
+        add(labels,actions,"§SAVED CUSTOM PRESETS",null);
+        for(BackupPresetManager.Preset p:savedPresets) {
+            final String pid="preset:"+p.id;
+            boolean act=pid.equals(cur);
+            add(labels,actions,(act?"✓ ":"○ ")+p.name+"\n"+p.summary,()->{
+                if(applyScene(pid,true)) {
+                    if(sfx!=null) sfx.preview(store.value("ui_sounds_pack","wood"),UiSoundEngine.roleSelect(),-1);
+                    toast("Applied preset: "+p.name);
                     scenesMenu(back);
                 }
             });
         }
-        add(labels,actions,"@sparkles|Save current look as my snapshot",()->{
-            saveCustomSceneSnapshot();
-            toast("Current appearance saved to your snapshot");
-            scenesMenu(back);
-        });
-        add(labels,actions,"§CIRCADIAN AUTO-SHIFT",null);
+        if(hasCustom) {
+            boolean act="custom".equals(cur);
+            add(labels,actions,(act?"✓ ":"○ ")+"Quick Snapshot · Restore your saved snapshot",()->{
+                if(applyScene("custom",true)) {
+                    toast("Restored your saved snapshot");
+                    scenesMenu(back);
+                }
+            });
+        }
+        add(labels,actions,"@sparkles|Save current look as named preset…",()->saveNamedPresetDialog(back));
+        if(!savedPresets.isEmpty()) {
+            add(labels,actions,"Manage saved presets ("+savedPresets.size()+")",()->managePresetsMenu(back));
+        }
+        add(labels,actions,"§BACKUP & CIRCADIAN",null);
+        add(labels,actions,"@settings|Backup & restore full config\n"+backupSummary(),()->backupRestoreMenu(()->scenesMenu(back)));
         add(labels,actions,"Day / Night auto-shift: "+onOff(autoShift),()->{
             boolean next=!autoShift;
             store.setFlag("scene_auto_day_night",next);
@@ -7902,7 +7790,230 @@ public final class MainActivity extends Activity {
             }
             scenesMenu(back);
         });
-        menu("Living-room scenes",labels,actions,back);
+        menu("Living-room scenes & presets",labels,actions,back);
+    }
+    private void saveNamedPresetDialog(Runnable back) {
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        TextView sub=text("Save your wallpaper treatment, glass optics, icons, focus motion, Quick Settings & screensaver as a reusable preset.",18,muted());
+        LinearLayout.LayoutParams subP=new LinearLayout.LayoutParams(-1,-2); subP.bottomMargin=px(14);
+        box.addView(sub,subP);
+        EditText edit=new EditText(this);
+        edit.setText("Look "+(BackupPresetManager.listPresets(store).size()+1));
+        edit.setHint("e.g. Movie Night, Morning Minimal, Neon");
+        edit.setSingleLine(true);
+        edit.setTextColor(foreground()); edit.setHintTextColor(muted());
+        edit.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,px(22));
+        edit.setPadding(px(18),px(14),px(18),px(14));
+        edit.setBackground(shapeRadius(themed(0x1AFFFFFF,0xBB182435),accent(),2,12));
+        box.addView(edit,new LinearLayout.LayoutParams(-1,px(60)));
+        TextView tip=text("Tip: You can also save, switch, and export presets from Phone Studio.",15,muted());
+        LinearLayout.LayoutParams tp=new LinearLayout.LayoutParams(-1,-2); tp.topMargin=px(10);
+        box.addView(tip,tp);
+        showBladePanel("Save named preset",box,"Save preset",()->{
+            String nm=edit.getText().toString().trim();
+            BackupPresetManager.Preset saved=BackupPresetManager.savePreset(store,nm);
+            if(saved!=null) toast("Saved preset: "+saved.name);
+            scenesMenu(back);
+        },()->scenesMenu(back),edit);
+    }
+    private void managePresetsMenu(Runnable back) {
+        List<BackupPresetManager.Preset> savedPresets=BackupPresetManager.listPresets(store);
+        List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
+        add(labels,actions,"§SELECT A PRESET TO RENAME OR DELETE",null);
+        for(BackupPresetManager.Preset p:savedPresets) {
+            add(labels,actions,p.name+"\n"+p.summary,()->{
+                List<String> ol=new ArrayList<>(); List<Runnable> oa=new ArrayList<>();
+                add(ol,oa,"Apply \""+p.name+"\"",()->{
+                    applyScene("preset:"+p.id,true);
+                    toast("Applied "+p.name);
+                    scenesMenu(back);
+                });
+                add(ol,oa,"Rename preset…",()->renameNamedPresetDialog(p,back));
+                add(ol,oa,"Delete preset",()->{
+                    BackupPresetManager.deletePreset(store,p.id);
+                    toast("Deleted preset: "+p.name);
+                    if(BackupPresetManager.listPresets(store).isEmpty()) scenesMenu(back);
+                    else managePresetsMenu(back);
+                });
+                menu(p.name,ol,oa,()->managePresetsMenu(back));
+            });
+        }
+        menu("Manage saved presets",labels,actions,()->scenesMenu(back));
+    }
+    private void renameNamedPresetDialog(BackupPresetManager.Preset preset, Runnable back) {
+        LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
+        EditText edit=new EditText(this);
+        edit.setText(preset.name);
+        edit.setSingleLine(true);
+        edit.setTextColor(foreground()); edit.setHintTextColor(muted());
+        edit.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,px(22));
+        edit.setPadding(px(18),px(14),px(18),px(14));
+        edit.setBackground(shapeRadius(themed(0x1AFFFFFF,0xBB182435),accent(),2,12));
+        box.addView(edit,new LinearLayout.LayoutParams(-1,px(60)));
+        showBladePanel("Rename preset",box,"Save",()->{
+            String nm=edit.getText().toString().trim();
+            if(!nm.isEmpty() && BackupPresetManager.renamePreset(store,preset.id,nm)) {
+                toast("Renamed to "+nm);
+            }
+            managePresetsMenu(back);
+        },()->managePresetsMenu(back),edit);
+    }
+    private String backupSummary() {
+        File local=BackupPresetManager.localBackupFile(this);
+        int presets=BackupPresetManager.listPresets(store).size();
+        if(local.exists()) {
+            java.text.SimpleDateFormat fmt=new java.text.SimpleDateFormat("MMM d, HH:mm",Locale.getDefault());
+            return "TV backup "+fmt.format(new java.util.Date(local.lastModified()))+" · "+presets+" preset"+(presets==1?"":"s");
+        }
+        return presets>0?(presets+" custom preset"+(presets==1?"":"s")+" · Phone Studio export"):"Local TV backup & Phone Studio JSON";
+    }
+    private void backupRestoreMenu(Runnable back) {
+        File local=BackupPresetManager.localBackupFile(this);
+        String localInfo=local.exists()
+                ?("Saved "+new java.text.SimpleDateFormat("MMM d, HH:mm",Locale.getDefault()).format(new java.util.Date(local.lastModified()))+" · "+Math.max(1,local.length()/1024)+" KB")
+                :"No local backup saved yet";
+        List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
+        add(labels,actions,"§LOCAL TV BACKUP",null);
+        add(labels,actions,"@sparkles|Save full TV backup now\nCaptures all settings, apps, presets & remote keys",()->{
+            if(BackupPresetManager.saveLocalBackup(this,store,versionName())) {
+                toast("Full launcher backup saved on TV");
+            } else {
+                toast("Could not save local backup");
+            }
+            backupRestoreMenu(back);
+        });
+        add(labels,actions,"Restore from TV backup\n"+localInfo,()->{
+            int n=BackupPresetManager.restoreLocalBackup(this,store);
+            if(n>0) {
+                applyFullUiRefresh();
+                toast("Restored "+n+" settings from TV backup");
+            } else {
+                toast("Save a TV backup first");
+            }
+            backupRestoreMenu(back);
+        });
+        add(labels,actions,"§PHONE STUDIO EXPORT / IMPORT",null);
+        add(labels,actions,"@wifi|Download or restore .json on your phone\nOpen Phone Studio → TV & Remote tab",()->phoneDropPanel(()->backupRestoreMenu(back)));
+        menu("Backup & restore",labels,actions,back);
+    }
+    private Map<String,String> appNameMap() {
+        Map<String,String> map=new HashMap<>();
+        for(AppCatalog.App app:apps) map.put(app.pkg,name(app.pkg));
+        return map;
+    }
+    private String remoteKeyMapSummary() {
+        int count=RemoteKeyMapper.activeMappingCount(store);
+        boolean global=RemoteKeyMapper.isGlobalEnabled(store);
+        if(count==0) return "No buttons mapped · Tap to customize";
+        return count+" button"+(count==1?"":"s")+" mapped · "+(global?"Global":"In-Luma only");
+    }
+    private void remoteKeyMappingMenu(Runnable back) {
+        boolean global=RemoteKeyMapper.isGlobalEnabled(store);
+        boolean a11yOn=QuickSettingsOverlayService.isAccessibilityServiceEnabled(this);
+        Map<String,String> appNames=appNameMap();
+        List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
+        add(labels,actions,"§CAPTURE & SCOPE",null);
+        add(labels,actions,"@sparkles|Press any remote button to map…\nLearn custom keys on your TV remote",()->captureCustomRemoteKeyDialog(back));
+        add(labels,actions,"Work globally across all TV apps: "+onOff(global)+"\n"+(a11yOn?"Accessibility bridge active":"Enable Remote Overlay accessibility for global keys"),()->{
+            store.setFlag(RemoteKeyMapper.PREF_GLOBAL_ENABLED,!global);
+            if(!global && !a11yOn) {
+                toast("Enable Accessibility in Remote overlay setup for global keys");
+            }
+            remoteKeyMappingMenu(back);
+        });
+        if(!a11yOn) {
+            add(labels,actions,"@settings|Enable global remote bridge…",()->showAccessibilityDisclosureBlade(()->remoteKeyMappingMenu(back)));
+        }
+        add(labels,actions,"§REMAPPABLE REMOTE BUTTONS",null);
+        for(RemoteKeyMapper.KeySlot slot:RemoteKeyMapper.allKnownKeys(store)) {
+            final int keyCode=slot.code;
+            String mapped=RemoteKeyMapper.getMapping(store,keyCode);
+            String desc=mapped.isEmpty()?"Default ("+slot.hint+")":"→ "+RemoteKeyMapper.actionDisplayName(mapped,appNames);
+            add(labels,actions,(mapped.isEmpty()?"○ ":"✓ ")+slot.label+"\n"+desc,()->pickActionForRemoteKey(keyCode,back));
+        }
+        if(RemoteKeyMapper.activeMappingCount(store)>0) {
+            add(labels,actions,"§RESET",null);
+            add(labels,actions,"Clear all remote key mappings",()->{
+                RemoteKeyMapper.clearAllMappings(store);
+                toast("All remote button mappings cleared");
+                remoteKeyMappingMenu(back);
+            });
+        }
+        menu("Remote key mapping",labels,actions,back);
+    }
+    private void pickActionForRemoteKey(int keyCode, Runnable back) {
+        String current=RemoteKeyMapper.getMapping(store,keyCode);
+        String keyTitle=RemoteKeyMapper.keyDisplayName(keyCode);
+        List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
+        add(labels,actions,"§LUMA ACTIONS",null);
+        for(String[] row:RemoteKeyMapper.BUILTIN_ACTIONS) {
+            final String actVal=row[0];
+            boolean act=actVal.equals(current);
+            add(labels,actions,(act?"✓ ":"○ ")+row[1],()->{
+                RemoteKeyMapper.setMapping(store,keyCode,actVal);
+                toast(actVal.isEmpty()?(keyTitle+" reset to default"):(keyTitle+" → "+row[1]));
+                remoteKeyMappingMenu(back);
+            });
+        }
+        add(labels,actions,"§LAUNCH ANY TV APP",null);
+        for(AppCatalog.App app:apps) {
+            final String appAction=RemoteKeyMapper.ACTION_APP_PREFIX+app.pkg;
+            final String appLabel=name(app.pkg);
+            boolean act=appAction.equals(current);
+            add(labels,actions,(act?"✓ ":"○ ")+appLabel,()->{
+                RemoteKeyMapper.setMapping(store,keyCode,appAction);
+                toast(keyTitle+" → "+appLabel);
+                remoteKeyMappingMenu(back);
+            });
+        }
+        menu("Map "+keyTitle,labels,actions,()->remoteKeyMappingMenu(back));
+    }
+    private void captureCustomRemoteKeyDialog(Runnable back) {
+        QuickSettingsOverlayService.sKeyCaptureActive=true;
+        final Dialog cap=new Dialog(this,android.R.style.Theme_Translucent_NoTitleBar_Fullscreen);
+        FrameLayout scrim=new FrameLayout(this);
+        scrim.setBackgroundColor(0xB8050810);
+        LinearLayout card=new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER);
+        card.setPadding(px(40),px(34),px(40),px(34));
+        card.setBackground(shapeRadius(themed(0xEE18141A,0xEE0E1725),accent(),2,24));
+        TextView ttl=text("Press any button on your TV remote",28,0xFFFFFFFF);
+        ttl.setTypeface(medium);
+        ttl.setGravity(Gravity.CENTER);
+        card.addView(ttl,new LinearLayout.LayoutParams(-2,-2));
+        TextView hint=text("Color keys, Guide, Info, Search, Source, Subtitle, or any custom shortcut key.\nNavigation arrows, OK, Home, Volume & Power stay protected.\nPress Back to cancel.",18,muted());
+        hint.setGravity(Gravity.CENTER);
+        hint.setLineSpacing(px(5),1f);
+        LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(px(620),-2); hp.topMargin=px(16);
+        card.addView(hint,hp);
+        scrim.addView(card,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
+        cap.setContentView(scrim);
+        cap.setOnDismissListener(d->QuickSettingsOverlayService.sKeyCaptureActive=false);
+        final boolean[] sawDown={false};
+        cap.setOnKeyListener((d,keyCode,ev)->{
+            if(ev.getAction()==KeyEvent.ACTION_DOWN) {
+                sawDown[0]=true;
+                return true;
+            }
+            if(ev.getAction()==KeyEvent.ACTION_UP && sawDown[0]) {
+                if(keyCode==KeyEvent.KEYCODE_BACK || keyCode==KeyEvent.KEYCODE_ESCAPE) {
+                    cap.dismiss();
+                    return true;
+                }
+                if(RemoteKeyMapper.isProtectedKey(keyCode)) {
+                    toast("Navigation, Home, Volume & Power keys stay protected");
+                    return true;
+                }
+                cap.dismiss();
+                RemoteKeyMapper.rememberCapturedKey(store,keyCode);
+                toast("Captured: "+RemoteKeyMapper.keyDisplayName(keyCode));
+                pickActionForRemoteKey(keyCode,back);
+                return true;
+            }
+            return true;
+        });
+        cap.show();
     }
     private Intent mirroringConnectionSettings() {
         Intent intent=new Intent("com.tcl.miracast.app.DeviceList").setPackage("com.tcl.miracast");
@@ -9984,11 +10095,12 @@ public final class MainActivity extends Activity {
         return s.replace("\\","\\\\").replace("\"","\\\"").replace("\n"," ").replace("\r"," ");
     }
     private String buildStudioStateJson() {
-        StringBuilder sb=new StringBuilder(2048);
+        StringBuilder sb=new StringBuilder(4096);
         sb.append('{');
         sb.append("\"activeScene\":\"").append(jsonEscape(store.value("active_scene",""))).append("\",");
         sb.append("\"sceneLabel\":\"").append(jsonEscape(sceneSummary())).append("\",");
         sb.append("\"autoDayNight\":").append(store.flag("scene_auto_day_night",false)).append(',');
+        sb.append("\"presets\":").append(BackupPresetManager.presetsSummaryJson(store)).append(',');
         sb.append("\"background\":\"").append(jsonEscape(store.value("background","app_glow"))).append("\",");
         sb.append("\"backgroundTreatment\":\"").append(jsonEscape(backgroundTreatment())).append("\",");
         sb.append("\"treatmentIntensity\":").append(treatmentIntensity()).append(',');
@@ -10006,11 +10118,33 @@ public final class MainActivity extends Activity {
         sb.append("\"iconSize\":").append(store.number("icon_size_pct",100)).append(',');
         sb.append("\"focusBorderFit\":\"").append(jsonEscape(focusBorderFit())).append("\",");
         sb.append("\"focusMotionStyle\":\"").append(jsonEscape(store.value("focus_motion_style","liquid"))).append("\",");
+        sb.append("\"focusGlassStyle\":\"").append(jsonEscape(focusGlassStyle(false))).append("\",");
+        sb.append("\"focusZoomMode\":").append(focusZoomMode(false)).append(',');
+        sb.append("\"focusSpringSpeed\":").append(focusSpringSpeed(false)).append(',');
         sb.append("\"clockStyle\":\"").append(jsonEscape(store.value("clock_style","modern"))).append("\",");
         sb.append("\"soundPack\":\"").append(jsonEscape(sfx!=null?sfx.pack():store.value("ui_sounds_pack","wood"))).append("\",");
         sb.append("\"ambientGlow\":").append(store.flag("ambient_glow",false)).append(',');
         sb.append("\"labels\":").append(store.flag("labels",false)).append(',');
         sb.append("\"showDock\":").append(store.flag("show_dock",true)).append(',');
+        sb.append("\"qsLayout\":\"").append(jsonEscape(store.value("qs_layout","control_center"))).append("\",");
+        sb.append("\"qsPosition\":\"").append(jsonEscape(store.value("qs_position","right"))).append("\",");
+        sb.append("\"qsStyle\":\"").append(jsonEscape(store.value("qs_style","frosted"))).append("\",");
+        sb.append("\"qsFrost\":").append(store.number("qs_frost",45)).append(',');
+        sb.append("\"qsFloating\":").append(store.flag("qs_floating",true)).append(',');
+        sb.append("\"qsLiveBrightness\":").append(store.flag("qs_live_brightness",true)).append(',');
+        sb.append("\"qsStatusPills\":").append(store.flag("qs_status_pills",true)).append(',');
+        sb.append("\"qsBorderless\":").append(store.flag("qs_borderless",true)).append(',');
+        sb.append("\"qsThemeIcons\":").append(store.flag("qs_theme_icons",true)).append(',');
+        sb.append("\"qsScrim\":").append(store.flag("qs_scrim",true)).append(',');
+        sb.append("\"screensaverStyle\":\"").append(jsonEscape(screensaverStyle())).append("\",");
+        sb.append("\"idleClockMinutes\":").append(store.number("idle_clock_minutes",30)).append(',');
+        sb.append("\"screensaverClockPos\":\"").append(jsonEscape(screensaverClockPos())).append("\",");
+        sb.append("\"screensaverClockSurface\":\"").append(jsonEscape(screensaverClockSurfaceStyle())).append("\",");
+        sb.append("\"screensaverPhotoGrade\":\"").append(jsonEscape(screensaverPhotoGrade())).append("\",");
+        sb.append("\"screensaverShowWeather\":").append(screensaverShowWeather()).append(',');
+        sb.append("\"screensaverDimming\":").append(screensaverDimming()).append(',');
+        sb.append("\"keyMapGlobal\":").append(RemoteKeyMapper.isGlobalEnabled(store)).append(',');
+        sb.append("\"keyMappings\":").append(RemoteKeyMapper.toJsonArray(store,appNameMap())).append(',');
         sb.append("\"weatherCity\":\"").append(jsonEscape(store.value("weather_custom_city",""))).append("\",");
         sb.append("\"apps\":[");
         List<String> favs=favorites();
@@ -10045,6 +10179,51 @@ public final class MainActivity extends Activity {
         } else if("save_scene".equals(op)) {
             saveCustomSceneSnapshot();
             msg="Saved your current look!";
+            toast(msg);
+        } else if("save_preset".equals(op)) {
+            String nm=params.getOrDefault("name","").trim();
+            BackupPresetManager.Preset saved=BackupPresetManager.savePreset(store,nm);
+            msg=saved!=null?("Saved preset: "+saved.name):"Could not save preset";
+            toast(msg);
+        } else if("apply_preset".equals(op)) {
+            String id=params.getOrDefault("id","");
+            if(applyScene("preset:"+id,true)) {
+                if(sfx!=null) sfx.preview(store.value("ui_sounds_pack","wood"),UiSoundEngine.roleSelect(),-1);
+                msg="Applied "+sceneDisplayName("preset:"+id);
+                toast(msg);
+            } else {
+                msg="Preset not found";
+            }
+        } else if("delete_preset".equals(op)) {
+            String id=params.getOrDefault("id","");
+            msg=BackupPresetManager.deletePreset(store,id)?"Deleted preset":"Preset not found";
+        } else if("copy_home_to_all".equals(op)) {
+            copyHomeIconsToAllApps();
+            copyHomeFocusToAllApps();
+            copyHomeGlowToAllApps();
+            IconStylingEngine.clearCache();
+            rebuildContentInPlace();
+            msg="Synced Home style to All Apps";
+            toast(msg);
+        } else if("preview_screensaver".equals(op)) {
+            closeBlade();
+            handler.postDelayed(this::showIdleClock,120);
+            msg="Opening screensaver on TV";
+        } else if("preview_qs".equals(op)) {
+            closeBlade();
+            handler.postDelayed(()->QuickSettingsOverlayService.showOrToggle(this),120);
+            msg="Toggled Quick Settings on TV";
+        } else if("set_key_map".equals(op)) {
+            int code=0;
+            try { code=Integer.parseInt(params.getOrDefault("code","0")); } catch(Exception ignored) {}
+            String action=params.getOrDefault("action","");
+            if(code>0 && !RemoteKeyMapper.isProtectedKey(code)) {
+                RemoteKeyMapper.setMapping(store,code,action);
+                msg=action.isEmpty()?(RemoteKeyMapper.keyDisplayName(code)+" reset"):(RemoteKeyMapper.keyDisplayName(code)+" updated");
+            }
+        } else if("clear_key_maps".equals(op)) {
+            RemoteKeyMapper.clearAllMappings(store);
+            msg="Cleared all remote key mappings";
             toast(msg);
         } else if("set".equals(op)) {
             String k=params.getOrDefault("key","");
@@ -10081,6 +10260,7 @@ public final class MainActivity extends Activity {
             try { v=Integer.parseInt(params.getOrDefault("val","0")); } catch(Exception ignored) {}
             if(!k.isEmpty()) {
                 store.setNumber(k,v);
+                if("idle_clock_minutes".equals(k)) resetIdleTimer();
                 if(k.startsWith("icon_")) IconStylingEngine.clearCache();
                 refreshGlassSurfaces();
                 refreshWallpaperPalette();
@@ -10091,7 +10271,10 @@ public final class MainActivity extends Activity {
         } else if("toggle".equals(op)) {
             String k=params.getOrDefault("key","");
             if(!k.isEmpty()) {
-                boolean def="show_home_icons".equals(k)||"show_dock".equals(k)||"recents".equals(k)||"dock_spring_lens".equals(k);
+                boolean def="show_home_icons".equals(k)||"show_dock".equals(k)||"recents".equals(k)||"dock_spring_lens".equals(k)
+                        ||RemoteKeyMapper.PREF_GLOBAL_ENABLED.equals(k)||"screensaver_show_weather".equals(k)
+                        ||"qs_floating".equals(k)||"qs_live_brightness".equals(k)||"qs_status_pills".equals(k)
+                        ||"qs_borderless".equals(k)||"qs_theme_icons".equals(k)||"qs_scrim".equals(k);
                 boolean next=!store.flag(k,def);
                 store.setFlag(k,next);
                 if("scene_auto_day_night".equals(k) && next) checkCircadianScene();
@@ -10180,6 +10363,17 @@ public final class MainActivity extends Activity {
             }
             public String onStudioAction(Map<String,String> params){
                 return handleStudioActionOnUi(params);
+            }
+            public String onBackupExportRequested(){
+                return BackupPresetManager.exportBackupJson(store,versionName());
+            }
+            public String onBackupImportRequested(String json){
+                if(destroyed || store==null) return "{\"ok\":false,\"error\":\"TV unavailable\"}";
+                int count=BackupPresetManager.importBackupJson(store,json);
+                if(count<0) return "{\"ok\":false,\"error\":\"Invalid Luma Home backup file\"}";
+                applyFullUiRefresh();
+                toast("Restored "+count+" settings from backup");
+                return "{\"ok\":true,\"restored\":"+count+",\"message\":\"Restored "+count+" settings on TV\",\"state\":"+buildStudioStateJson()+"}";
             }
         });
         if(server.start())phoneDrop=server;else server.stop();
@@ -10954,6 +11148,12 @@ public final class MainActivity extends Activity {
     private void updateGlanceWeather(WeatherService.WeatherInfo info) {
         if(info==null) return;
         latestWeather=info;
+        if(store!=null) {
+            String badge=(info.emoji!=null && !info.emoji.isEmpty()?(info.emoji+" "):"")
+                    +info.tempDisplay()+" · "+info.conditionText
+                    +(!info.city.isEmpty()?(" · "+info.city):"");
+            store.set("weather_cached_badge",badge);
+        }
         if(glanceIconView!=null) glanceIconView.setText(info.emoji);
         if(glanceTempView!=null) glanceTempView.setText(info.tempDisplay());
         if(glanceCondView!=null) glanceCondView.setText("  ·  "+info.conditionText);
@@ -11591,6 +11791,59 @@ public final class MainActivity extends Activity {
         if("off".equals(m)) return "Off";
         return "Cinematic";
     }
+    private String screensaverPhotoGrade() { return store.value("screensaver_photo_grade","match"); }
+    private boolean screensaverShowWeather() { return store.flag("screensaver_show_weather",true); }
+    private String screensaverWeatherBadgeText() {
+        if(latestWeather!=null) {
+            return (latestWeather.emoji!=null && !latestWeather.emoji.isEmpty()?(latestWeather.emoji+" "):"")
+                    +latestWeather.tempDisplay()+" · "+latestWeather.conditionText
+                    +(!latestWeather.city.isEmpty()?(" · "+latestWeather.city):"");
+        }
+        return store.value("weather_cached_badge","");
+    }
+    private android.graphics.ColorMatrixColorFilter resolveScreensaverPhotoFilter() {
+        String grade=screensaverPhotoGrade();
+        if("none".equals(grade)) return null;
+        if("match".equals(grade)) {
+            return TreatmentColorFilters.build(backgroundTreatment(),treatmentIntensity(),accent());
+        }
+        return TreatmentColorFilters.build(grade,75,accent());
+    }
+    private void screensaverPhotoGradeChoice(Runnable back) {
+        final String[] keys={
+                "match","none",
+                "noir","editorial","midnight","amber","emerald","duotone",
+                "teal_orange","kodachrome","polaroid","sepia","cyber_neon","bleach_bypass","velvia","vintage_fade",
+                "negative","mono_negative","cyanotype","infrared"
+        };
+        final String[] opts={
+                "Match Home treatment · Mirrors your Home film grade ("+treatmentStyleName()+")",
+                "Natural (None) · Original ungraded photo colors",
+                "Monochrome Noir · High-contrast cinema black & white",
+                "Muted Editorial · Architectural matte finish",
+                "Midnight Indigo · Cool late-night blue grade",
+                "Warm Amber · Golden tungsten lounge warmth",
+                "Forest Emerald · Deep alpine green shadows",
+                "Obsidian Duotone · Accent-tinted art print",
+                "Hollywood Blockbuster · Teal shadows & warm golden highlights",
+                "Vintage Slide · Rich archival Kodachrome saturation",
+                "Instant Matte · Soft lifted Polaroid shadows",
+                "Archival Sepia · Warm antique darkroom tone",
+                "Neo-Tokyo Neon · Electric cyan & magenta night grade",
+                "Bleach Bypass · Gritty silver-retained contrast",
+                "Chroma Vivid · Lush Velvia landscape punch",
+                "Sun-Faded 70s · Nostalgic warm-washed film fade",
+                "Color Negative · Darkroom backlit color negative",
+                "Silver Negative · Monochrome contact-sheet negative",
+                "Prussian Cyanotype · Classic cobalt blueprint print",
+                "Aerochrome Infrared · Surreal false-color infrared swap"
+        };
+        int sel=Math.max(0,Arrays.asList(keys).indexOf(screensaverPhotoGrade()));
+        choice("Screensaver photo grade",opts,sel,idx->{
+            store.set("screensaver_photo_grade",keys[idx]);
+            startScreensaverStagePreview();
+        },back);
+    }
     private List<String> screensaverPhotoUris() {
         List<String> uris=new ArrayList<>();
         for(File f:PhoneDropServer.listSavedFiles(this,store)) {
@@ -11858,7 +12111,7 @@ public final class MainActivity extends Activity {
             time.setFormat12Hour("h:mm"); time.setFormat24Hour("H:mm");
             time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,px(190));
             time.setTextColor(0xEEFFFFFF);
-            time.setTypeface(medium);
+            time.setTypeface(clockTypeface());
             time.setIncludeFontPadding(false);
             box.addView(time,new LinearLayout.LayoutParams(-2,-2));
             TextClock date=new TextClock(this);
@@ -11867,6 +12120,15 @@ public final class MainActivity extends Activity {
             date.setTextColor(0x99FFFFFF);
             date.setTypeface(medium);
             box.addView(date,new LinearLayout.LayoutParams(-2,-2));
+            if(screensaverShowWeather()) {
+                String wBadge=screensaverWeatherBadgeText();
+                if(!wBadge.isEmpty()) {
+                    TextView wv=text(wBadge,20,0xCCFFFFFF);
+                    wv.setTypeface(medium);
+                    LinearLayout.LayoutParams wp=new LinearLayout.LayoutParams(-2,-2); wp.topMargin=px(12);
+                    box.addView(wv,wp);
+                }
+            }
             TextView hint=text("Screensaver Preview · Minimal OLED",15,0x66FFFFFF);
             LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(-2,-2); hp.topMargin=px(24);
             box.addView(hint,hp);
@@ -11879,6 +12141,7 @@ public final class MainActivity extends Activity {
             final long crossfadeMs=500L;
             final int dimPct=screensaverDimming();
             final int dimAlpha=Math.round(dimPct*2.55f);
+            final android.graphics.ColorMatrixColorFilter ssGradeFilter=resolveScreensaverPhotoFilter();
 
             final android.graphics.Bitmap ssSharpBmp=android.graphics.Bitmap.createBitmap(240,135,android.graphics.Bitmap.Config.ARGB_8888);
             final android.graphics.Bitmap ssFrostBmp=android.graphics.Bitmap.createBitmap(240,135,android.graphics.Bitmap.Config.ARGB_8888);
@@ -11933,8 +12196,9 @@ public final class MainActivity extends Activity {
                                 int pw=Math.max(1,bmp.getWidth()), ph=Math.max(1,bmp.getHeight());
                                 float sc=Math.max(240f/pw,135f/ph);
                                 float dw=pw*sc, dh=ph*sc;
-                                cvS.drawBitmap(bmp,null,new android.graphics.RectF((240f-dw)/2f,(135f-dh)/2f,(240f+dw)/2f,(135f+dh)/2f),
-                                        new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+                                android.graphics.Paint gp=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                                if(ssGradeFilter!=null) gp.setColorFilter(ssGradeFilter);
+                                cvS.drawBitmap(bmp,null,new android.graphics.RectF((240f-dw)/2f,(135f-dh)/2f,(240f+dw)/2f,(135f+dh)/2f),gp);
                                 if(dimAlpha>0) cvS.drawColor(Color.argb(dimAlpha,0,0,0));
                                 ssSharpShader[0]=new android.graphics.BitmapShader(ssSharpBmp,
                                         android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
@@ -11960,6 +12224,7 @@ public final class MainActivity extends Activity {
                         }
                     };
                     iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    if(ssGradeFilter!=null) iv.setColorFilter(ssGradeFilter);
                     layers[i]=iv;
                     wrap.addView(iv,new FrameLayout.LayoutParams(-1,-1));
                     photoDeck.addView(wrap,new FrameLayout.LayoutParams(-1,-1));
@@ -12104,6 +12369,16 @@ public final class MainActivity extends Activity {
                 date.setTypeface(medium);
                 date.setShadowLayer(px(4),0,px(1),0x90000000);
                 glassCard.addView(date,new LinearLayout.LayoutParams(-2,-2));
+                if(screensaverShowWeather()) {
+                    String wBadge=screensaverWeatherBadgeText();
+                    if(!wBadge.isEmpty()) {
+                        TextView wv=text(wBadge,centerClock?21:17,0xE0FFFFFF);
+                        wv.setTypeface(medium);
+                        wv.setShadowLayer(px(4),0,px(1),0x90000000);
+                        LinearLayout.LayoutParams wp=new LinearLayout.LayoutParams(-2,-2); wp.topMargin=px(8);
+                        glassCard.addView(wv,wp);
+                    }
+                }
 
                 FrameLayout.LayoutParams cp;
                 if(centerClock) {
@@ -12238,6 +12513,7 @@ public final class MainActivity extends Activity {
             store.setFlag("screensaver_shuffle",!shuffle);
             screensaverMenu(back);
         });
+        add(labels,actions,"Photo color grade: "+TreatmentColorFilters.screensaverGradeLabel(screensaverPhotoGrade()),()->screensaverPhotoGradeChoice(()->screensaverMenu(back)));
         add(labels,actions,"@wifi|Frame photos: "+(photoCount==0?"Scan QR to add":photoCount+" saved"),()->{
             stopScreensaverStagePreview();
             if(photoCount==0) phoneDropPanel(()->screensaverMenu(back));
@@ -12269,6 +12545,10 @@ public final class MainActivity extends Activity {
                     store.set("screensaver_clock_surface_style",new String[]{"glass","matte","solid","system"}[idx]);
                     screensaverMenu(back);
                 },()->screensaverMenu(back)));
+        add(labels,actions,"Weather on clock: "+onOff(screensaverShowWeather()),()->{
+            store.setFlag("screensaver_show_weather",!screensaverShowWeather());
+            screensaverMenu(back);
+        });
         add(labels,actions,"Night dimming: "+dim+"%",()->screensaverDimmingDialog(back));
         add(labels,actions,"Restore screensaver defaults",()->{
             store.setNumber("idle_clock_minutes",30);
@@ -12279,6 +12559,8 @@ public final class MainActivity extends Activity {
             store.setFlag("screensaver_shuffle",true);
             store.set("screensaver_clock_pos","bottom_left");
             store.set("screensaver_clock_surface_style","glass");
+            store.set("screensaver_photo_grade","match");
+            store.setFlag("screensaver_show_weather",true);
             store.setNumber("screensaver_dimming",15);
             store.setFlag("override_system_screensaver",true);
             applySystemScreensaverOverride(this, true);
@@ -12407,7 +12689,7 @@ public final class MainActivity extends Activity {
             time.setFormat12Hour("h:mm"); time.setFormat24Hour("H:mm");
             time.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,px(210));
             time.setTextColor(0xEEFFFFFF);
-            time.setTypeface(medium);
+            time.setTypeface(clockTypeface());
             time.setIncludeFontPadding(false);
             box.addView(time,new LinearLayout.LayoutParams(-2,-2));
             TextClock date=new TextClock(this);
@@ -12416,6 +12698,15 @@ public final class MainActivity extends Activity {
             date.setTextColor(0x99FFFFFF);
             date.setTypeface(medium);
             box.addView(date,new LinearLayout.LayoutParams(-2,-2));
+            if(screensaverShowWeather()) {
+                String wBadge=screensaverWeatherBadgeText();
+                if(!wBadge.isEmpty()) {
+                    TextView wv=text(wBadge,22,0xCCFFFFFF);
+                    wv.setTypeface(medium);
+                    LinearLayout.LayoutParams wp=new LinearLayout.LayoutParams(-2,-2); wp.topMargin=px(14);
+                    box.addView(wv,wp);
+                }
+            }
             TextView hint=text("Press any button to wake",16,0x55FFFFFF);
             LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(-2,-2); hp.topMargin=px(32);
             box.addView(hint,hp);
@@ -12474,6 +12765,7 @@ public final class MainActivity extends Activity {
         final long crossfadeMs=1400L;
         final int dimPct=screensaverDimming();
         final int dimAlpha=Math.round(dimPct*2.55f);
+        final android.graphics.ColorMatrixColorFilter ssGradeFilter=resolveScreensaverPhotoFilter();
 
         final FrameLayout stage=new FrameLayout(this);
         stage.setBackgroundColor(0xFF060911);
@@ -12577,8 +12869,9 @@ public final class MainActivity extends Activity {
                             int pw=Math.max(1,bmp.getWidth()), ph=Math.max(1,bmp.getHeight());
                             float sc=Math.max(240f/pw,135f/ph);
                             float dw=pw*sc, dh=ph*sc;
-                            cvS.drawBitmap(bmp,null,new android.graphics.RectF((240f-dw)/2f,(135f-dh)/2f,(240f+dw)/2f,(135f+dh)/2f),
-                                    new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
+                            android.graphics.Paint gp=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                            if(ssGradeFilter!=null) gp.setColorFilter(ssGradeFilter);
+                            cvS.drawBitmap(bmp,null,new android.graphics.RectF((240f-dw)/2f,(135f-dh)/2f,(240f+dw)/2f,(135f+dh)/2f),gp);
                             int[] pxSample=new int[48*27];
                             android.graphics.Bitmap tiny=android.graphics.Bitmap.createScaledBitmap(ssSharpBmp,48,27,true);
                             tiny.getPixels(pxSample,0,48,0,0,48,27);
@@ -12615,6 +12908,7 @@ public final class MainActivity extends Activity {
                 };
                 iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
                 iv.setLayerType(View.LAYER_TYPE_HARDWARE,null);
+                if(ssGradeFilter!=null) iv.setColorFilter(ssGradeFilter);
                 layers[i]=iv;
                 wrap.addView(iv,new FrameLayout.LayoutParams(-1,-1));
                 photoDeck.addView(wrap,new FrameLayout.LayoutParams(-1,-1));
@@ -12764,6 +13058,16 @@ public final class MainActivity extends Activity {
             date.setTypeface(medium);
             date.setShadowLayer(px(4),0,px(1),0x90000000);
             glassCard.addView(date,new LinearLayout.LayoutParams(-2,-2));
+            if(screensaverShowWeather()) {
+                String wBadge=screensaverWeatherBadgeText();
+                if(!wBadge.isEmpty()) {
+                    TextView wv=text(wBadge,centerClock?21:17,0xE0FFFFFF);
+                    wv.setTypeface(medium);
+                    wv.setShadowLayer(px(4),0,px(1),0x90000000);
+                    LinearLayout.LayoutParams wp=new LinearLayout.LayoutParams(-2,-2); wp.topMargin=px(8);
+                    glassCard.addView(wv,wp);
+                }
+            }
 
             int grav=centerClock?Gravity.CENTER:("bottom_right".equals(clockPos)?(Gravity.BOTTOM|Gravity.RIGHT):(Gravity.BOTTOM|Gravity.LEFT));
             FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(-2,-2,grav);
