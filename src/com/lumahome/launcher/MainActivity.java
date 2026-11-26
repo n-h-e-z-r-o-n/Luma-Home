@@ -197,6 +197,7 @@ public final class MainActivity extends Activity {
     private android.graphics.Bitmap blurredWallpaperBackdrop;
     private String blurredWallpaperKey="";
     private int overrideFrostPct=-1;
+    private int overrideColorIntensity=-1;
     private final OvershootInterpolator liquidOvershoot=new OvershootInterpolator(0.75f);
     private final DecelerateInterpolator crispDecel=new DecelerateInterpolator(1.6f);
     private final android.view.animation.PathInterpolator silkEase=new android.view.animation.PathInterpolator(0.22f,1f,0.36f,1f);
@@ -732,7 +733,7 @@ public final class MainActivity extends Activity {
     }
     private int foreground() { return Color.WHITE; }
     private boolean wallpaperTheme(){return "wallpaper".equals(store.value("theme","wallpaper"))&&wallpaperSeed!=0;}
-    private int colorIntensity(){return Math.max(0,Math.min(100,store.number("color_intensity",45)));}
+    private int colorIntensity(){return overrideColorIntensity>=0?overrideColorIntensity:Math.max(0,Math.min(100,store.number("color_intensity",45)));}
     private int themed(int warm,int cool) { return wallpaperTheme()?ThemePalette.tint(wallpaperSeed,warm,colorIntensity()):"cool".equals(store.value("theme","wallpaper"))?cool:warm; }
     private String themeName(){String theme=store.value("theme","wallpaper");return "wallpaper".equals(theme)?"Extract from wallpaper":"cool".equals(theme)?"Cool slate":"Warm glass";}
     private String paletteKey(){return "v1:"+store.value("background","app_glow")+":"+store.value("background_image","");}
@@ -7964,7 +7965,7 @@ public final class MainActivity extends Activity {
                 "Background: "+bgLabel,
                 "Menu theme: "+themeName(),
                 "Glass & surfaces: "+glassSurfacesSummary(),
-                "Wallpaper tint: "+colorIntensity()+"%",
+                "Adaptive menu tint: "+colorIntensity()+"%",
                 "@sparkles|Volume HUD appearance: "+volumeHudAppearanceSummary(),
                 "High contrast: "+onOff(store.flag("contrast")),
                 "@sparkles|3D door perspective: "+getSettingsPerspectiveSummary(),
@@ -7998,7 +7999,7 @@ public final class MainActivity extends Activity {
                                     updateWorkspaceAndMenuSurfaces();
                                 },this::appearanceMenu),
                         ()->glassSurfacesMenu(this::appearanceMenu),
-                        this::colorIntensityDialog,
+                        ()->colorIntensityDialog(this::appearanceMenu),
                         ()->volumeHudAppearanceMenu(this::appearanceMenu),
                         ()->{store.setFlag("contrast",!store.flag("contrast"));rebuildContentInPlace();updateWorkspaceAndMenuSurfaces();appearanceMenu();},
                         ()->perspectiveMenu(this::appearanceMenu),
@@ -9844,23 +9845,27 @@ public final class MainActivity extends Activity {
             focusGlowSectionMenu(allApps,back);
         },()->glowCustomColorMenu(allApps,back),slider);
     }
-    private void colorIntensityDialog(){
+    private void colorIntensityDialog(){ colorIntensityDialog(this::appearanceMenu); }
+    private void colorIntensityDialog(Runnable back){
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
         TextView value=text("",22,foreground());value.setTypeface(medium);box.addView(value);
-        TextView hint=text("Left / Right on D-pad to adjust tint strength.",18,muted());
+        TextView hint=text("Left / Right on D-pad to adjust how strongly wallpaper colors tint menus & focus.",18,muted());
         LinearLayout.LayoutParams hintParams=new LinearLayout.LayoutParams(-1,-2);hintParams.topMargin=px(4);box.addView(hint,hintParams);
         LinearLayout sample=new LinearLayout(this);sample.setOrientation(LinearLayout.VERTICAL);sample.setPadding(px(22),px(20),px(22),px(20));
-        TextView title=text("Wallpaper colors",23,Color.WHITE);title.setTypeface(medium);sample.addView(title);
-        TextView description=text(wallpaperSeed==0?"No usable wallpaper color. Warm glass is the fallback.":"A soft tint for menus, buttons and focus.",18,muted());
+        TextView title=text("Adaptive UI palette",23,Color.WHITE);title.setTypeface(medium);sample.addView(title);
+        String descText=!wallpaperTheme()
+                ?"Set Menu theme to Extract from wallpaper to apply this tint live."
+                :(wallpaperSeed==0?"No usable wallpaper color. Warm glass is the fallback.":"Controls how strongly wallpaper colors tint menus, buttons & focus.");
+        TextView description=text(descText,18,muted());
         LinearLayout.LayoutParams descParams=new LinearLayout.LayoutParams(-1,-2);descParams.topMargin=px(4);sample.addView(description,descParams);
         TextView selected=text("Focused menu row",20,Color.WHITE);selected.setGravity(Gravity.CENTER_VERTICAL);selected.setPadding(px(16),0,px(16),0);
         LinearLayout.LayoutParams itemParams=new LinearLayout.LayoutParams(-1,px(52));itemParams.topMargin=px(16);sample.addView(selected,itemParams);
         LinearLayout.LayoutParams sampleParams=new LinearLayout.LayoutParams(-1,-2);sampleParams.topMargin=px(18);sampleParams.bottomMargin=px(18);box.addView(sample,sampleParams);
-        SeekBar slider=new SeekBar(this);slider.setMax(100);slider.setProgress(colorIntensity());slider.setKeyProgressIncrement(5);slider.setFocusableInTouchMode(true);
+        SeekBar slider=new SeekBar(this);slider.setMax(100);slider.setProgress(store.number("color_intensity",45));slider.setKeyProgressIncrement(5);slider.setFocusableInTouchMode(true);
         box.addView(slider,new LinearLayout.LayoutParams(-1,px(64)));
         Runnable update=()->{
             int strength=slider.getProgress(),seed=wallpaperSeed==0?0xFF9A6A52:wallpaperSeed;
-            value.setText("Color intensity · "+strength+"%");
+            value.setText("Adaptive menu tint · "+strength+"%");
             int accent=store.flag("contrast")?0xFFFFFF00:ThemePalette.accent(seed,strength);
             sample.setBackground(shapeRadius(ThemePalette.tint(seed,0xF7161113,strength),0x22FFFFFF,1,16));
             description.setTextColor(ThemePalette.muted(seed,strength));
@@ -9869,14 +9874,26 @@ public final class MainActivity extends Activity {
             slider.setThumbTintList(android.content.res.ColorStateList.valueOf(accent));
         };
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
-            public void onProgressChanged(SeekBar bar,int progress,boolean user){update.run();}
+            public void onProgressChanged(SeekBar bar,int progress,boolean user){
+                update.run();
+                if(user) {
+                    overrideColorIntensity=progress;
+                    updateWorkspaceAndMenuSurfaces();
+                }
+            }
             public void onStartTrackingTouch(SeekBar bar){}
             public void onStopTrackingTouch(SeekBar bar){}
         });
         update.run();
-        showBladePanel("Wallpaper tint",box,"Save",()->{
-            store.setNumber("color_intensity",slider.getProgress());refreshWallpaperPalette();updateWorkspaceAndMenuSurfaces();appearanceMenu();
-        },this::appearanceMenu,slider);
+        showBladePanel("Adaptive menu tint",box,"Save",()->{
+            overrideColorIntensity=-1;
+            store.setNumber("color_intensity",slider.getProgress());refreshWallpaperPalette();updateWorkspaceAndMenuSurfaces();
+            if(back!=null) back.run();
+        },()->{
+            overrideColorIntensity=-1;
+            updateWorkspaceAndMenuSurfaces();
+            if(back!=null) back.run();
+        },slider);
     }
     private void backgroundMenu() { backgroundMenu(this::appearanceMenu); }
     private void backgroundMenu(Runnable back) {
@@ -9950,7 +9967,7 @@ public final class MainActivity extends Activity {
         add(labels,actions,"§BACKGROUND TREATMENT",null);
         add(labels,actions,"Treatment style: "+treatmentStyleName(),()->treatmentStyleChoice(()->backgroundMenu(back)));
         add(labels,actions,"Treatment intensity: "+treatmentIntensity()+"%",()->treatmentIntensityDialog(()->backgroundMenu(back)));
-        add(labels,actions,"Wallpaper tint: "+colorIntensity()+"%",this::colorIntensityDialog);
+        add(labels,actions,"Adaptive menu tint: "+colorIntensity()+"%",()->colorIntensityDialog(()->backgroundMenu(back)));
         add(labels,actions,"Restore default background",()->{
             store.set("background","app_glow");
             store.set("background_treatment","none");
@@ -12975,6 +12992,7 @@ public final class MainActivity extends Activity {
         overrideFrostPct=-1;
         overrideTreatmentStyle=null;
         overrideTreatmentIntensity=-1;
+        overrideColorIntensity=-1;
         treatmentStyleRowIds=null;
         syncTreatmentLayers();
         activeBladeBox=null;

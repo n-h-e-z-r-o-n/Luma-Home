@@ -1244,7 +1244,7 @@ final class PhoneDropServer {
             + "        <button data-v='warm' onclick=\"setPref('theme','warm')\">Warm Glass</button>\n"
             + "        <button data-v='cool' onclick=\"setPref('theme','cool')\">Cool Slate</button>\n"
             + "      </div>\n"
-            + "      <div class='sub-label'><span>Tint Intensity</span><span id='tintVal' class='sub-val'>75%</span></div>\n"
+            + "      <div class='sub-label'><span>Adaptive Menu Tint</span><span id='tintVal' class='sub-val'>75%</span></div>\n"
             + "      <div class='slider-wrap'><input id='tintRange' type='range' min='0' max='100' step='5' value='75' onchange=\"setNum('color_intensity',this.value)\" oninput=\"document.getElementById('tintVal').textContent=this.value+'%'\"></div>\n"
             + "      <div class='divider'></div>\n"
             + "      <div class='sub-label'><span>Background Treatment</span></div>\n"
