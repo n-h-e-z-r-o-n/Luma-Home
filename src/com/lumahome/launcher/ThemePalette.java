@@ -53,6 +53,58 @@ final class ThemePalette {
         float sat=Math.min(0.35f,Math.max(0.08f,0.10f+factor*0.18f));
         return color(hsv[0],sat,.78f);
     }
+
+    /**
+     * Builds a 5-color luminous slider palette extracted from the wallpaper seed(s):
+     * [0] startColor (deep saturated wallpaper root)
+     * [1] midColor (vibrant luminous wallpaper body)
+     * [2] shoulderColor (incandescent bright tint before tip)
+     * [3] tipColor (white-hot leading edge)
+     * [4] accentLabelColor (crisp luminous color for icon and percentage readout)
+     */
+    static int[] luminousRamp(int primarySeed, int secondarySeed) {
+        float[] p = hsv(primarySeed != 0 ? primarySeed : 0xFF38BDF8);
+        float h1 = p[0];
+        float s1 = p[1];
+
+        // Graceful platinum-luminous ramp for near-monochrome wallpapers
+        if (s1 < 0.08f) {
+            return new int[]{
+                    color(h1, Math.max(0.04f, s1), 0.72f),
+                    color(h1, Math.max(0.05f, s1 * 1.1f), 0.88f),
+                    color(h1, 0.03f, 0.96f),
+                    0xFFFFFFFF,
+                    color(h1, Math.max(0.06f, s1 * 1.2f), 0.96f)
+            };
+        }
+
+        float hMid = (h1 + 18f) % 360f;
+        if (secondarySeed != 0) {
+            float[] q = hsv(secondarySeed);
+            if (q[1] >= 0.14f) {
+                float dh = ((q[0] - h1 + 540f) % 360f) - 180f;
+                if (Math.abs(dh) >= 10f && Math.abs(dh) <= 85f) {
+                    hMid = (h1 + dh * 0.65f + 360f) % 360f;
+                }
+            }
+        }
+
+        float startSat = Math.min(0.96f, Math.max(0.72f, s1 * 1.15f));
+        float midSat = Math.min(0.86f, Math.max(0.50f, s1 * 0.88f));
+        float shoulderSat = Math.min(0.30f, Math.max(0.14f, s1 * 0.36f));
+        float labelSat = Math.min(0.78f, Math.max(0.42f, s1 * 0.82f));
+
+        int startCol = color(h1, startSat, 0.88f);
+        int midCol = color(hMid, midSat, 0.98f);
+        int shoulderCol = color(hMid, shoulderSat, 1.00f);
+        int rTip = Math.min(255, Math.round(255f * 0.95f + ((midCol >> 16) & 255) * 0.05f));
+        int gTip = Math.min(255, Math.round(255f * 0.95f + ((midCol >> 8) & 255) * 0.05f));
+        int bTip = Math.min(255, Math.round(255f * 0.95f + (midCol & 255) * 0.05f));
+        int tipCol = 0xFF000000 | (rTip << 16) | (gTip << 8) | bTip;
+        int labelCol = color(hMid, labelSat, 1.00f);
+        return new int[]{startCol, midCol, shoulderCol, tipCol, labelCol};
+    }
+
     private static float[] hsv(int color) {
         float r=((color>>16)&255)/255f,g=((color>>8)&255)/255f,b=(color&255)/255f;
         float max=Math.max(r,Math.max(g,b)),min=Math.min(r,Math.min(g,b)),d=max-min,h=0;

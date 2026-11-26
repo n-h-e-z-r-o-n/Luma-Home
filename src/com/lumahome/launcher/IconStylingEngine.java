@@ -62,7 +62,7 @@ public final class IconStylingEngine {
                       int glassFrost, float glassSheen, int glassTint, boolean glassContrast, boolean livePlate) {
             this.style = style != null ? style : "brand";
             this.color = color != null ? color : "original";
-            this.shape = shape != null ? shape : "circle";
+            this.shape = shape != null ? shape : "squircle";
             this.sizePct = sizePct > 0 ? sizePct : 100;
             this.background = background != null ? background : "auto";
             this.effects = effects != null ? effects : "shadow";
@@ -80,7 +80,12 @@ public final class IconStylingEngine {
         }
 
         public String cacheKey(String pkg, int targetSize) {
-            String key = pkg + ":" + targetSize + ":" + style + ":" + color + ":" + shape + ":" + sizePct + ":" + background + ":" + effects + ":" + accentColor;
+            return cacheKey(pkg, targetSize, targetSize);
+        }
+
+        public String cacheKey(String pkg, int targetW, int targetH) {
+            String dim = targetW == targetH ? String.valueOf(targetW) : (targetW + "x" + targetH);
+            String key = pkg + ":" + dim + ":" + style + ":" + color + ":" + shape + ":" + sizePct + ":" + background + ":" + effects + ":" + accentColor;
             if (usesGlassPlate(this)) {
                 key += ":g" + glassFrost + ":" + Math.round(glassSheen * 100f) + ":" + Integer.toHexString(glassTint)
                         + ":" + (glassContrast ? 1 : 0) + ":" + (livePlate ? "live" : "baked");
@@ -91,8 +96,31 @@ public final class IconStylingEngine {
 
     /** True when the icon sits on the liquid glass plate (explicit glass background, or glass style on auto). */
     public static boolean usesGlassPlate(Config config) {
-        if (config == null) return false;
+        if (config == null || isFrameless(config.shape)) return false;
         return "glass".equals(config.background) || ("glass".equals(config.style) && "auto".equals(config.background));
+    }
+
+    public static boolean isFrameless(String shape) {
+        return "frameless".equals(shape);
+    }
+
+    public static boolean usesCustomPath(String shape) {
+        if (shape == null) return false;
+        return "superellipse".equals(shape) || "teardrop".equals(shape) || "petal".equals(shape)
+                || "scallop".equals(shape) || "hexagon".equals(shape) || "octagon".equals(shape)
+                || "shield".equals(shape) || "cushion".equals(shape);
+    }
+
+    public static int shapeTileWidth(String shape, int baseSize) {
+        if ("landscape".equals(shape)) return Math.round(baseSize * 1.62f);
+        if ("poster".equals(shape)) return Math.round(baseSize * 0.84f);
+        return baseSize;
+    }
+
+    public static int shapeTileHeight(String shape, int baseSize) {
+        if ("landscape".equals(shape)) return Math.round(baseSize * 0.92f);
+        if ("poster".equals(shape)) return Math.round(baseSize * 1.12f);
+        return baseSize;
     }
 
     /** Result of glyph extraction for one app icon. Style-independent, so it is cached separately. */
@@ -142,22 +170,25 @@ public final class IconStylingEngine {
 
     public static Drawable getStyledIcon(Context context, String pkg, Drawable original, int width, int height, Config config) {
         if (original == null) return null;
-        int targetSize = Math.max(16, Math.min(width > 0 ? width : 160, height > 0 ? height : 160));
+        int targetW = Math.max(16, width > 0 ? width : 160);
+        int targetH = Math.max(16, height > 0 ? height : 160);
+        int targetMin = Math.min(targetW, targetH);
         long revision=0;
         if(pkg!=null)try { revision=context.getPackageManager().getPackageInfo(pkg,0).lastUpdateTime; }catch(Exception ignored){}
-        String key = config.cacheKey(pkg != null ? pkg : "sample", targetSize)+":"+revision;
+        String key = config.cacheKey(pkg != null ? pkg : "sample", targetW, targetH)+":"+revision;
         if(original instanceof BitmapDrawable)key+=":"+((BitmapDrawable)original).getBitmap().getGenerationId();
         Drawable cached = sCache.get(key);
         if (cached != null) return cached.getConstantState().newDrawable(context.getResources()).mutate();
 
         try {
             // Brand and Original keep flattened logos intact on "auto" background,
-            // but when the user explicitly selects the "glass" background, extract adaptive foreground glyphs
-            // so the liquid glass plate is visible behind the app symbol.
-            boolean extractGlyph = (!"brand".equals(config.style) && !"original".equals(config.style))
+            // except when using the "glass" background or "frameless" cutout shape so the
+            // floating adaptive foreground glyph can sit directly over glass or wallpaper.
+            boolean extractGlyph = isFrameless(config.shape)
+                    || (!"brand".equals(config.style) && !"original".equals(config.style))
                     || "glass".equals(config.background);
-            Glyph glyph=extractGlyph?obtainGlyph((pkg==null?"sample":pkg)+":"+revision,original,targetSize):null;
-            Bitmap rendered=(glyph!=null&&glyph.ok)?renderStyledBitmap(glyph,targetSize,config):renderOriginalFallback(original,targetSize,config);
+            Glyph glyph=extractGlyph?obtainGlyph((pkg==null?"sample":pkg)+":"+revision,original,targetMin):null;
+            Bitmap rendered=(glyph!=null&&glyph.ok)?renderStyledBitmap(glyph,targetW,targetH,config):renderOriginalFallback(original,targetW,targetH,config);
             if (rendered != null) {
                 Drawable result = new BitmapDrawable(context.getResources(), rendered);
                 sCache.put(key, result);
@@ -197,48 +228,270 @@ public final class IconStylingEngine {
     // Rendering
     // ---------------------------------------------------------------------------------------------
 
-    private static Path shapePath(RectF bounds, float radius, int targetSize) {
-        Path path = new Path();
-        if (radius >= targetSize / 2f - 0.5f) {
-            path.addOval(bounds, Path.Direction.CW);
+    public static Path buildShapePath(String shape, RectF baseBounds, float outset, Path reuse) {
+        Path path = reuse != null ? reuse : new Path();
+        path.reset();
+        if (baseBounds == null || baseBounds.width() <= 0f || baseBounds.height() <= 0f) return path;
+        float L = baseBounds.left - outset;
+        float T = baseBounds.top - outset;
+        float R = baseBounds.right + outset;
+        float B = baseBounds.bottom + outset;
+        float w = R - L;
+        float h = B - T;
+        if (w <= 0.5f || h <= 0.5f) return path;
+        float cx = (L + R) * 0.5f;
+        float cy = (T + B) * 0.5f;
+        float baseMin = Math.min(baseBounds.width(), baseBounds.height());
+        float minDim = Math.min(w, h);
+        RectF r = new RectF(L, T, R, B);
+
+        if ("teardrop".equals(shape)) {
+            float rBig = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.5f + outset));
+            float rTip = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.11f + outset));
+            path.addRoundRect(r, new float[]{rBig, rBig, rBig, rBig, rTip, rTip, rBig, rBig}, Path.Direction.CW);
+            return path;
+        }
+        if ("petal".equals(shape)) {
+            float rBig = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.48f + outset));
+            float rSharp = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.10f + outset));
+            path.addRoundRect(r, new float[]{rBig, rBig, rSharp, rSharp, rBig, rBig, rSharp, rSharp}, Path.Direction.CW);
+            return path;
+        }
+        if ("superellipse".equals(shape)) {
+            float rx = w * 0.5f;
+            float ry = h * 0.5f;
+            double exp = 2.0 / 4.4;
+            int steps = 96;
+            for (int i = 0; i < steps; i++) {
+                double a = (2.0 * Math.PI * i) / steps;
+                double ca = Math.cos(a), sa = Math.sin(a);
+                float x = (float) (cx + rx * Math.signum(ca) * Math.pow(Math.abs(ca), exp));
+                float y = (float) (cy + ry * Math.signum(sa) * Math.pow(Math.abs(sa), exp));
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            path.close();
+            return path;
+        }
+        if ("scallop".equals(shape)) {
+            float baseHalf = baseMin * 0.5f;
+            float amp = baseHalf * 0.068f;
+            float meanR = Math.max(1f, minDim * 0.5f - amp);
+            float scaleX = w / Math.max(1f, minDim);
+            float scaleY = h / Math.max(1f, minDim);
+            int steps = 128;
+            for (int i = 0; i < steps; i++) {
+                double a = (2.0 * Math.PI * i) / steps;
+                float rad = Math.max(1f, meanR + (float) (amp * Math.cos(8.0 * a)));
+                float x = cx + rad * scaleX * (float) Math.cos(a);
+                float y = cy + rad * scaleY * (float) Math.sin(a);
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            path.close();
+            return path;
+        }
+        if ("hexagon".equals(shape)) {
+            float rx = baseBounds.width() * 0.495f + outset * 1.12f;
+            float ry = baseBounds.height() * 0.455f + outset;
+            float[] vx = {cx - rx, cx - rx * 0.50f, cx + rx * 0.50f, cx + rx, cx + rx * 0.50f, cx - rx * 0.50f};
+            float[] vy = {cy, cy - ry, cy - ry, cy, cy + ry, cy + ry};
+            float t = 0.16f;
+            for (int i = 0; i < 6; i++) {
+                int prev = (i + 5) % 6;
+                int next = (i + 1) % 6;
+                float sx = vx[i] + (vx[prev] - vx[i]) * t;
+                float sy = vy[i] + (vy[prev] - vy[i]) * t;
+                float ex = vx[i] + (vx[next] - vx[i]) * t;
+                float ey = vy[i] + (vy[next] - vy[i]) * t;
+                if (i == 0) path.moveTo(sx, sy);
+                else path.lineTo(sx, sy);
+                path.quadTo(vx[i], vy[i], ex, ey);
+            }
+            path.close();
+            return path;
+        }
+        if ("octagon".equals(shape)) {
+            float baseCut = baseMin * 0.24f;
+            float cut = Math.max(0f, Math.min(minDim * 0.44f, baseCut + outset * 0.5858f));
+            if (cut <= 1f) {
+                path.addRect(r, Path.Direction.CW);
+            } else {
+                path.moveTo(L + cut, T);
+                path.lineTo(R - cut, T);
+                path.lineTo(R, T + cut);
+                path.lineTo(R, B - cut);
+                path.lineTo(R - cut, B);
+                path.lineTo(L + cut, B);
+                path.lineTo(L, B - cut);
+                path.lineTo(L, T + cut);
+                path.close();
+            }
+            return path;
+        }
+        if ("shield".equals(shape)) {
+            float rTop = Math.min(w * 0.28f, Math.max(2f, baseMin * 0.18f + outset));
+            float yMid = T + h * 0.48f;
+            float tipW = Math.max(2f, w * 0.055f);
+            float tipLift = Math.max(1f, h * 0.024f);
+            float tipY = B + Math.max(0f, outset * 0.12f);
+            path.moveTo(L + rTop, T);
+            path.lineTo(R - rTop, T);
+            path.arcTo(new RectF(R - rTop * 2f, T, R, T + rTop * 2f), 270f, 90f, false);
+            path.lineTo(R, yMid);
+            path.cubicTo(R, T + h * 0.72f, cx + w * 0.24f, B - h * 0.07f, cx + tipW, tipY - tipLift);
+            path.quadTo(cx, tipY, cx - tipW, tipY - tipLift);
+            path.cubicTo(cx - w * 0.24f, B - h * 0.07f, L, T + h * 0.72f, L, yMid);
+            path.lineTo(L, T + rTop);
+            path.arcTo(new RectF(L, T, L + rTop * 2f, T + rTop * 2f), 180f, 90f, false);
+            path.close();
+            return path;
+        }
+        if ("cushion".equals(shape)) {
+            float rx = w * 0.5f;
+            float ry = h * 0.5f;
+            int steps = 96;
+            for (int i = 0; i < steps; i++) {
+                double a = (2.0 * Math.PI * i) / steps;
+                float x = cx + rx * (float) (0.915 * Math.cos(a) + 0.085 * Math.cos(3.0 * a));
+                float y = cy + ry * (float) (0.915 * Math.sin(a) - 0.085 * Math.sin(3.0 * a));
+                if (i == 0) path.moveTo(x, y);
+                else path.lineTo(x, y);
+            }
+            path.close();
+            return path;
+        }
+
+        float baseRad = getShapeCornerRadius(shape, baseMin);
+        float rad = Math.min(minDim * 0.5f, Math.max(0f, baseRad + outset));
+        if (rad >= minDim * 0.5f - 0.5f && Math.abs(w - h) <= 1f) {
+            path.addOval(r, Path.Direction.CW);
         } else {
-            path.addRoundRect(bounds, radius, radius, Path.Direction.CW);
+            path.addRoundRect(r, rad, rad, Path.Direction.CW);
         }
         return path;
     }
 
+    private static int sampleBorderFillColor(Bitmap bmp) {
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        if (w <= 0 || h <= 0) return 0xFF181D24;
+        long r = 0, g = 0, b = 0, cnt = 0;
+        int[][] pts = {
+                {w / 8, h / 8}, {w * 7 / 8, h / 8}, {w / 8, h * 7 / 8}, {w * 7 / 8, h * 7 / 8},
+                {w / 2, Math.max(0, h / 12)}, {w / 2, Math.min(h - 1, h * 11 / 12)},
+                {Math.max(0, w / 12), h / 2}, {Math.min(w - 1, w * 11 / 12), h / 2}
+        };
+        for (int[] pt : pts) {
+            int c = bmp.getPixel(Math.max(0, Math.min(w - 1, pt[0])), Math.max(0, Math.min(h - 1, pt[1])));
+            if (Color.alpha(c) >= 200) {
+                r += Color.red(c); g += Color.green(c); b += Color.blue(c); cnt++;
+            }
+        }
+        if (cnt == 0) return 0xFF181D24;
+        return Color.rgb((int) (r / cnt), (int) (g / cnt), (int) (b / cnt));
+    }
+
     /** Aspect-preserving artwork clipped to the selected shape (optionally colour-filtered). */
-    private static Bitmap renderShapedArtwork(Bitmap fullOriginal, int targetSize, Config config, ColorFilter filter) {
-        Bitmap output = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888);
+    private static Bitmap renderShapedArtwork(Bitmap fullOriginal, int targetW, int targetH, Config config, ColorFilter filter) {
+        Bitmap output = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(output);
 
-        RectF bounds = new RectF(0, 0, targetSize, targetSize);
-        float radius = getShapeCornerRadius(config.shape, targetSize);
-        Path path = shapePath(bounds, radius, targetSize);
+        int targetMin = Math.min(targetW, targetH);
+        RectF bounds = new RectF(0, 0, targetW, targetH);
+        float radius = getShapeCornerRadius(config.shape, targetMin);
+        Path path = buildShapePath(config.shape, bounds, 0f, null);
+        boolean frameless = isFrameless(config.shape);
 
-        renderBackground(canvas,path,bounds,radius,config);
-        canvas.save();canvas.clipPath(path);
-        Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);paint.setColorFilter(filter);
-        float scale=Math.max(.65f,Math.min(1.35f,config.sizePct/100f));
-        // Full tile artwork fills the mask for every package, regardless of its colors.
-        // Transparent standalone symbols retain optical sizing instead of being cropped.
+        renderBackground(canvas, path, bounds, radius, config);
+        canvas.save();
+        if (!frameless) canvas.clipPath(path);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+        paint.setColorFilter(filter);
+        float scale = Math.max(.65f, Math.min(1.35f, config.sizePct / 100f));
+        // Full tile artwork fills the mask when its aspect ratio matches the tile;
+        // mismatched square icons inside landscape/poster cards sit on a color-matched plate without cropping.
         boolean tileArtwork = hasArtworkBacking(fullOriginal);
-        float available=targetSize*Math.min(.94f,.76f*scale);
-        float factor=tileArtwork
-                ? Math.max(targetSize/(float)fullOriginal.getWidth(),targetSize/(float)fullOriginal.getHeight())*Math.max(1f,scale)
-                : Math.min(available/fullOriginal.getWidth(),available/fullOriginal.getHeight());
-        float w=fullOriginal.getWidth()*factor,h=fullOriginal.getHeight()*factor;
-        if(!tileArtwork && "circle".equals(config.shape)){
-            float diagonal=(float)Math.hypot(w,h),limit=targetSize*.93f;
-            if(diagonal>limit){w*=limit/diagonal;h*=limit/diagonal;}
+        float srcAspect = fullOriginal.getWidth() / (float) Math.max(1, fullOriginal.getHeight());
+        float dstAspect = targetW / (float) Math.max(1, targetH);
+        boolean aspectMatches = Math.max(srcAspect / dstAspect, dstAspect / srcAspect) <= 1.38f;
+        float w, h;
+        if (frameless) {
+            float availW = targetW * Math.min(0.92f, 0.80f * scale);
+            float availH = targetH * Math.min(0.92f, 0.80f * scale);
+            float factor = Math.min(availW / fullOriginal.getWidth(), availH / fullOriginal.getHeight());
+            w = fullOriginal.getWidth() * factor;
+            h = fullOriginal.getHeight() * factor;
+            RectF dst = new RectF((targetW - w) / 2f, (targetH - h) / 2f, (targetW + w) / 2f, (targetH + h) / 2f);
+            Path softClip = null;
+            if (tileArtwork) {
+                softClip = new Path();
+                float sr = Math.min(w, h) * 0.24f;
+                softClip.addRoundRect(dst, sr, sr, Path.Direction.CW);
+            }
+            if (!"none".equals(config.effects)) {
+                Paint shadow = new Paint(paint);
+                shadow.setColorFilter(new PorterDuffColorFilter(0x52000000, PorterDuff.Mode.SRC_IN));
+                RectF offset = new RectF(dst);
+                offset.offset(0, targetMin * 0.032f);
+                if (softClip != null) {
+                    canvas.save();
+                    Path sClip = new Path(softClip);
+                    sClip.offset(0, targetMin * 0.032f);
+                    canvas.clipPath(sClip);
+                    canvas.drawBitmap(fullOriginal, null, offset, shadow);
+                    canvas.restore();
+                } else {
+                    canvas.drawBitmap(fullOriginal, null, offset, shadow);
+                }
+            }
+            if (softClip != null) canvas.clipPath(softClip);
+            canvas.drawBitmap(fullOriginal, null, dst, paint);
+            canvas.restore();
+            return output;
+        } else if (tileArtwork && aspectMatches) {
+            float factor = Math.max(targetW / (float) fullOriginal.getWidth(), targetH / (float) fullOriginal.getHeight()) * Math.max(1f, scale);
+            w = fullOriginal.getWidth() * factor;
+            h = fullOriginal.getHeight() * factor;
+        } else if (tileArtwork) {
+            // Square brand tile placed inside a landscape or poster card: fill card with its edge tone
+            if ("auto".equals(config.background) && ("brand".equals(config.style) || "original".equals(config.style))) {
+                Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+                fill.setColor(sampleBorderFillColor(fullOriginal));
+                if (filter != null) fill.setColorFilter(filter);
+                canvas.drawRect(bounds, fill);
+            }
+            float availW = targetW * Math.min(0.86f, 0.78f * scale);
+            float availH = targetH * Math.min(0.86f, 0.78f * scale);
+            float factor = Math.min(availW / fullOriginal.getWidth(), availH / fullOriginal.getHeight());
+            w = fullOriginal.getWidth() * factor;
+            h = fullOriginal.getHeight() * factor;
+        } else {
+            float availW = targetW * Math.min(.94f, .76f * scale);
+            float availH = targetH * Math.min(.94f, .76f * scale);
+            float factor = Math.min(availW / fullOriginal.getWidth(), availH / fullOriginal.getHeight());
+            w = fullOriginal.getWidth() * factor;
+            h = fullOriginal.getHeight() * factor;
+            float diagLimit = "cushion".equals(config.shape) ? 0.78f
+                    : ("scallop".equals(config.shape) || "hexagon".equals(config.shape) || "shield".equals(config.shape)) ? 0.86f
+                    : ("circle".equals(config.shape) || "teardrop".equals(config.shape) || "petal".equals(config.shape)) ? 0.93f : 2f;
+            if (diagLimit < 1.5f) {
+                float diagonal = (float) Math.hypot(w, h), limit = targetMin * diagLimit;
+                if (diagonal > limit) { w *= limit / diagonal; h *= limit / diagonal; }
+            }
         }
-        RectF destination=new RectF((targetSize-w)/2f,(targetSize-h)/2f,(targetSize+w)/2f,(targetSize+h)/2f);
-        if("shadow".equals(config.effects)||"depth".equals(config.effects)){
-            Paint shadow=new Paint(paint);shadow.setColorFilter(new PorterDuffColorFilter(0x55000000,PorterDuff.Mode.SRC_IN));
-            RectF offset=new RectF(destination);offset.offset(0,targetSize*.018f);canvas.drawBitmap(fullOriginal,null,offset,shadow);
+        RectF destination = new RectF((targetW - w) / 2f, (targetH - h) / 2f, (targetW + w) / 2f, (targetH + h) / 2f);
+        if ("shadow".equals(config.effects) || "depth".equals(config.effects)) {
+            Paint shadow = new Paint(paint);
+            shadow.setColorFilter(new PorterDuffColorFilter(0x55000000, PorterDuff.Mode.SRC_IN));
+            RectF offset = new RectF(destination);
+            offset.offset(0, targetMin * .018f);
+            canvas.drawBitmap(fullOriginal, null, offset, shadow);
         }
-        canvas.drawBitmap(fullOriginal,null,destination,paint);canvas.restore();
-        if(!usesGlassPlate(config)&&(("paper".equals(config.style)&&!"glass".equals(config.effects))||"depth".equals(config.effects)))renderMaterialEdge(canvas,bounds,radius,targetSize);
+        canvas.drawBitmap(fullOriginal, null, destination, paint);
+        canvas.restore();
+        if (!usesGlassPlate(config) && (("paper".equals(config.style) && !"glass".equals(config.effects)) || "depth".equals(config.effects))) {
+            renderMaterialEdge(canvas, bounds, config.shape, targetMin);
+        }
         return output;
     }
 
@@ -258,7 +511,7 @@ public final class IconStylingEngine {
      * Used when no trustworthy glyph exists: keep the real logo intact rather than produce a broken
      * silhouette. Monochrome can safely desaturate (that never alters shapes); other styles keep colour.
      */
-    private static Bitmap renderOriginalFallback(Drawable original, int targetSize, Config config) {
+    private static Bitmap renderOriginalFallback(Drawable original, int targetW, int targetH, Config config) {
         Bitmap full = renderFullOriginalBitmap(original);
         if (full == null) return null;
         ColorFilter filter = null;
@@ -267,26 +520,27 @@ public final class IconStylingEngine {
             cm.setSaturation(0f);
             filter = new ColorMatrixColorFilter(cm);
         }
-        Bitmap out = renderShapedArtwork(full, targetSize, config, filter);
+        Bitmap out = renderShapedArtwork(full, targetW, targetH, config, filter);
         if (wantsBorderRim(config)) {
-            RectF bounds = new RectF(0, 0, targetSize, targetSize);
-            float radius = getShapeCornerRadius(config.shape, targetSize);
-            renderBorderRim(new Canvas(out), shapePath(bounds, radius, targetSize), bounds, radius, config);
+            RectF bounds = new RectF(0, 0, targetW, targetH);
+            renderBorderRim(new Canvas(out), bounds, config);
         }
         return out;
     }
 
-    private static Bitmap renderStyledBitmap(Glyph glyph, int targetSize, Config config) {
-        Bitmap output = Bitmap.createBitmap(targetSize, targetSize, Bitmap.Config.ARGB_8888);
+    private static Bitmap renderStyledBitmap(Glyph glyph, int targetW, int targetH, Config config) {
+        Bitmap output = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(output);
 
-        RectF bounds = new RectF(0, 0, targetSize, targetSize);
-        float radius = getShapeCornerRadius(config.shape, targetSize);
+        int targetMin = Math.min(targetW, targetH);
+        RectF bounds = new RectF(0, 0, targetW, targetH);
+        float radius = getShapeCornerRadius(config.shape, targetMin);
+        boolean frameless = isFrameless(config.shape);
 
         // Clip canvas to the user-selected icon shape
-        Path shapePath = shapePath(bounds, radius, targetSize);
+        Path shapePath = buildShapePath(config.shape, bounds, 0f, null);
 
-        // Step 1: Render background plate if not transparent
+        // Step 1: Render background plate if not transparent / frameless
         renderBackground(canvas, shapePath, bounds, radius, config);
 
         // Step 2: Transform glyph according to chosen style and color
@@ -295,16 +549,16 @@ public final class IconStylingEngine {
         // Step 3: Position and scale glyph by visual weight (ink area), not by bounding box
         if (styledGlyph != null) {
             canvas.save();
-            canvas.clipPath(shapePath);
+            if (!frameless) canvas.clipPath(shapePath);
 
-            RectF box = glyphBox(glyph, styledGlyph.getWidth(), styledGlyph.getHeight(), targetSize, config.shape, config.sizePct);
+            RectF box = glyphBox(glyph, styledGlyph.getWidth(), styledGlyph.getHeight(), targetW, targetH, config.shape, config.sizePct);
             Rect dst = new Rect(Math.round(box.left), Math.round(box.top), Math.round(box.right), Math.round(box.bottom));
 
             // Optional drop shadow effect under the glyph
-            if (("shadow".equals(config.effects)||"depth".equals(config.effects)) && !"flat".equals(config.style)) {
+            if ((frameless || "shadow".equals(config.effects) || "depth".equals(config.effects)) && !"flat".equals(config.style) && !"none".equals(config.effects)) {
                 Paint shadowPaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
-                shadowPaint.setColorFilter(new PorterDuffColorFilter(0x40000000, PorterDuff.Mode.SRC_IN));
-                int off = Math.max(1, targetSize / 50);
+                shadowPaint.setColorFilter(new PorterDuffColorFilter(frameless ? 0x58000000 : 0x40000000, PorterDuff.Mode.SRC_IN));
+                int off = Math.max(1, targetMin / (frameless ? 32 : 50));
                 Rect shadowDst = new Rect(dst.left, dst.top + off, dst.right, dst.bottom + off);
                 canvas.drawBitmap(styledGlyph, null, shadowDst, shadowPaint);
             }
@@ -314,18 +568,20 @@ public final class IconStylingEngine {
             canvas.restore();
         }
 
-        if("depth".equals(config.effects)&&!usesGlassPlate(config))renderMaterialEdge(canvas,bounds,radius,targetSize);
+        if (!frameless && "depth".equals(config.effects) && !usesGlassPlate(config)) {
+            renderMaterialEdge(canvas, bounds, config.shape, targetMin);
+        }
         // Step 4: Render subtle specular rim / border if requested or for glass style.
         // The liquid glass plate already carries its own optical rim, so never stack a second one on it.
         if (wantsBorderRim(config)) {
-            renderBorderRim(canvas, shapePath, bounds, radius, config);
+            renderBorderRim(canvas, bounds, config);
         }
 
         return output;
     }
 
     private static boolean wantsBorderRim(Config config) {
-        if (usesGlassPlate(config)) return false;
+        if (usesGlassPlate(config) || isFrameless(config.shape)) return false;
         return "border".equals(config.effects) || "glass".equals(config.style) || "outlined".equals(config.style) || "depth".equals(config.effects);
     }
 
@@ -333,33 +589,39 @@ public final class IconStylingEngine {
      * Sizes a glyph so that every icon carries similar visual weight: dense/solid glyphs are drawn a
      * little smaller, thin/airy glyphs a little larger, and nothing touches the curved edge of the shape.
      */
-    private static RectF glyphBox(Glyph glyph, int gw, int gh, int size, String shape, int sizePct) {
+    private static RectF glyphBox(Glyph glyph, int gw, int gh, int targetW, int targetH, String shape, int sizePct) {
+        int size = Math.min(targetW, targetH);
         float aspect = gw / (float) Math.max(1, gh);
-        float zoom=Math.max(.65f,Math.min(1.35f,sizePct/100f));
-        float base = size * 0.62f;
+        float zoom = Math.max(.65f, Math.min(1.35f, sizePct / 100f));
+        float base = size * (isFrameless(shape) ? 0.72f : 0.62f);
         float w, h;
         if (aspect >= 1f) { w = base; h = base / aspect; } else { h = base; w = base * aspect; }
 
         float area = Math.max(0.02f, glyph.fill) * w * h / (size * (float) size);
         float k = (float) Math.sqrt(0.20f / Math.max(0.01f, area));
         k = Math.max(0.86f, Math.min(1.14f, k));
-        w *= k*zoom;
-        h *= k*zoom;
+        w *= k * zoom;
+        h *= k * zoom;
 
-        float maxDim = size * 0.90f;
-        float m = Math.max(w, h);
-        if (m > maxDim) { w *= maxDim / m; h *= maxDim / m; }
+        float maxW = targetW * 0.88f;
+        float maxH = targetH * 0.88f;
+        if (w > maxW) { float f = maxW / w; w *= f; h *= f; }
+        if (h > maxH) { float f = maxH / h; w *= f; h *= f; }
 
-        float diagCap = "circle".equals(shape) ? 0.90f : "squircle".equals(shape) ? 0.96f : 1.30f;
+        float diagCap = "cushion".equals(shape) ? 0.78f
+                : ("scallop".equals(shape) || "hexagon".equals(shape) || "shield".equals(shape)) ? 0.86f
+                : ("circle".equals(shape) || "teardrop".equals(shape) || "petal".equals(shape)) ? 0.90f
+                : ("squircle".equals(shape) || "superellipse".equals(shape)) ? 0.96f
+                : "octagon".equals(shape) ? 0.98f : 1.30f;
         float diag = (float) Math.hypot(w, h);
         if (diag > diagCap * size) { float f = diagCap * size / diag; w *= f; h *= f; }
 
-        float left = (size - w) / 2f, top = (size - h) / 2f;
+        float left = (targetW - w) / 2f, top = (targetH - h) / 2f;
         return new RectF(left, top, left + w, top + h);
     }
 
     private static void renderBackground(Canvas canvas,Path shapePath,RectF bounds,float radius,Config config){
-        if("transparent".equals(config.background)||("original".equals(config.style)&&"auto".equals(config.background)))return;
+        if(isFrameless(config.shape)||"transparent".equals(config.background)||("original".equals(config.style)&&"auto".equals(config.background)))return;
         Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);canvas.save();canvas.clipPath(shapePath);
         if(usesGlassPlate(config)){
             // Live plate: the host view draws refracted backdrop + body + rim behind a transparent icon.
@@ -450,11 +712,12 @@ public final class IconStylingEngine {
         p.setShader(null);
 
         // 5. Single beveled 5-stop diagonal dual-lobe specular rim (matching dock)
-        float sw = Math.max(1.25f, Math.min(2.6f, bounds.width() / 64f));
+        float sw = Math.max(1.25f, Math.min(2.6f, Math.min(bounds.width(), bounds.height()) / 64f));
         float inset = sw / 2f;
         RectF strokeBounds = new RectF(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
         Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
         rim.setStyle(Paint.Style.STROKE);
+        rim.setStrokeJoin(Paint.Join.ROUND);
         rim.setStrokeWidth(sw);
         if (config.glassContrast) {
             rim.setColor(config.accentColor | 0xFF000000);
@@ -466,45 +729,40 @@ public final class IconStylingEngine {
                     new int[]{rimTop, 0x1CFFFFFF, 0x10000000, rimChromatic, rimBot},
                     new float[]{0f, 0.26f, 0.52f, 0.78f, 1f}, Shader.TileMode.CLAMP));
         }
-        if (radius >= bounds.width() / 2f - 0.5f) {
-            canvas.drawOval(strokeBounds, rim);
-        } else {
-            float innerRad = Math.max(0f, radius - inset);
-            canvas.drawRoundRect(strokeBounds, innerRad, innerRad, rim);
-        }
+        canvas.drawPath(buildShapePath(config.shape, bounds, -inset, null), rim);
     }
 
-    private static void renderMaterialEdge(Canvas canvas,RectF bounds,float radius,int size){
-        Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);p.setStyle(Paint.Style.STROKE);p.setStrokeWidth(Math.max(1,size*.012f));
-        p.setShader(new LinearGradient(0,0,0,size,0x60FFFFFF,0x70000000,Shader.TileMode.CLAMP));
-        RectF inner=new RectF(bounds);inner.inset(p.getStrokeWidth(),p.getStrokeWidth());
-        canvas.drawRoundRect(inner,Math.max(0,radius-p.getStrokeWidth()),Math.max(0,radius-p.getStrokeWidth()),p);
+    private static void renderMaterialEdge(Canvas canvas, RectF bounds, String shape, int minSize) {
+        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeJoin(Paint.Join.ROUND);
+        float sw = Math.max(1f, minSize * .012f);
+        p.setStrokeWidth(sw);
+        p.setShader(new LinearGradient(0, bounds.top, 0, bounds.bottom, 0x60FFFFFF, 0x70000000, Shader.TileMode.CLAMP));
+        canvas.drawPath(buildShapePath(shape, bounds, -sw, null), p);
     }
 
-    private static void renderBorderRim(Canvas canvas, Path shapePath, RectF bounds, float radius, Config config) {
+    private static void renderBorderRim(Canvas canvas, RectF bounds, Config config) {
         Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         rimPaint.setStyle(Paint.Style.STROKE);
-        rimPaint.setStrokeWidth(Math.max(1.2f, bounds.width() / 100f));
+        rimPaint.setStrokeJoin(Paint.Join.ROUND);
+        rimPaint.setStrokeWidth(Math.max(1.2f, Math.min(bounds.width(), bounds.height()) / 100f));
         float inset = rimPaint.getStrokeWidth() / 2f;
-        RectF strokeBounds = new RectF(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
 
-        int topRim = "outlined".equals(config.style)?0xDDFFFFFF:"glass".equals(config.style) ? 0x88FFFFFF : 0x3AFFFFFF;
+        int topRim = "outlined".equals(config.style) ? 0xDDFFFFFF : "glass".equals(config.style) ? 0x88FFFFFF : 0x3AFFFFFF;
         int botRim = 0x12FFFFFF;
-        rimPaint.setShader(new LinearGradient(0, strokeBounds.top, 0, strokeBounds.bottom, topRim, botRim, Shader.TileMode.CLAMP));
-
-        if (radius >= bounds.width() / 2f - 0.5f) {
-            canvas.drawOval(strokeBounds, rimPaint);
-        } else {
-            float innerRad = Math.max(0, radius - inset);
-            canvas.drawRoundRect(strokeBounds, innerRad, innerRad, rimPaint);
-        }
+        rimPaint.setShader(new LinearGradient(0, bounds.top + inset, 0, bounds.bottom - inset, topRim, botRim, Shader.TileMode.CLAMP));
+        canvas.drawPath(buildShapePath(config.shape, bounds, -inset, null), rimPaint);
     }
 
     public static float getShapeCornerRadius(String shape, float size) {
-        if ("squircle".equals(shape)) return size * 0.38f;
+        if ("circle".equals(shape)) return size / 2f;
         if ("rounded".equals(shape)) return size * 0.22f;
         if ("square".equals(shape)) return size * 0.08f;
-        return size / 2f; // circle
+        if ("landscape".equals(shape)) return size * 0.16f;
+        if ("poster".equals(shape)) return size * 0.18f;
+        if ("frameless".equals(shape)) return size * 0.24f;
+        return size * 0.38f; // squircle (default)
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -37,6 +37,7 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
+import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -84,6 +85,11 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     private AudioManager audioManager;
     private View overlayRoot;
     private View panelCard;
+    private View dimmerOverlayRoot;
+    private boolean dimmerAttached;
+    private static android.graphics.Bitmap sLastExtractedBackdropRef;
+    private static int sCachedBackdropPrimary;
+    private static int sCachedBackdropSecondary;
     private boolean overlayShowing;
     private boolean capturingSnapshot;
     private boolean dismissing;
@@ -331,6 +337,12 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                     sLastNavMs = android.os.SystemClock.uptimeMillis();
                     View cur = dialog.getCurrentFocus();
                     if (cur != null) {
+                        if ((keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+                                && cur.getTag() instanceof InlineHorizontalHandler) {
+                            if (((InlineHorizontalHandler) cur.getTag()).onHorizontalStep(keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1)) {
+                                return true;
+                            }
+                        }
                         View next = null;
                         int nextId = (dir == View.FOCUS_DOWN) ? cur.getNextFocusDownId()
                                 : (dir == View.FOCUS_UP) ? cur.getNextFocusUpId()
@@ -418,6 +430,120 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             android.util.Log.w(TAG, "Failed to update service info flags", e);
         }
         android.util.Log.i(TAG, "QuickSettingsOverlayService connected and filtering key events");
+        handler.post(() -> {
+            if (store == null) store = new LauncherStore(this);
+            ensureDimmerOverlayAttached();
+            applyDimmerAlpha(store.number("qs_brightness", 100), false);
+        });
+    }
+
+    private void ensureDimmerOverlayAttached() {
+        if (dimmerAttached && dimmerOverlayRoot != null) return;
+        if (windowManager == null) return;
+        View scrim = new View(this);
+        scrim.setBackgroundColor(0xFF000000);
+        scrim.setAlpha(0f);
+        scrim.setVisibility(View.GONE);
+        scrim.setClickable(false);
+        scrim.setFocusable(false);
+        scrim.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
+        WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                        | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+                PixelFormat.TRANSLUCENT);
+        lp.setTitle("LumaBrightnessDimmer");
+        try {
+            windowManager.addView(scrim, lp);
+            dimmerOverlayRoot = scrim;
+            dimmerAttached = true;
+        } catch (Exception e) {
+            android.util.Log.w(TAG, "Failed to attach brightness dimmer overlay: " + e.getMessage());
+        }
+    }
+
+    private void removeDimmerOverlay() {
+        if (dimmerOverlayRoot != null && windowManager != null) {
+            try {
+                windowManager.removeViewImmediate(dimmerOverlayRoot);
+            } catch (Exception ignored) {}
+        }
+        dimmerOverlayRoot = null;
+        dimmerAttached = false;
+    }
+
+    private void applyDimmerAlpha(int pct, boolean animate) {
+        int clamped = Math.max(10, Math.min(100, pct));
+        if (clamped >= 100) {
+            if (dimmerOverlayRoot != null) {
+                dimmerOverlayRoot.animate().cancel();
+                if (animate && dimmerOverlayRoot.getVisibility() == View.VISIBLE) {
+                    dimmerOverlayRoot.animate()
+                            .alpha(0f)
+                            .setDuration(130)
+                            .setInterpolator(new DecelerateInterpolator(1.3f))
+                            .withEndAction(() -> {
+                                if (dimmerOverlayRoot != null && dimmerOverlayRoot.getAlpha() <= 0.005f) {
+                                    dimmerOverlayRoot.setVisibility(View.GONE);
+                                }
+                            })
+                            .start();
+                } else {
+                    dimmerOverlayRoot.setAlpha(0f);
+                    dimmerOverlayRoot.setVisibility(View.GONE);
+                }
+            }
+            return;
+        }
+        ensureDimmerOverlayAttached();
+        if (dimmerOverlayRoot == null) return;
+        float dimFraction = (100f - clamped) / 90f;
+        float targetAlpha = Math.max(0f, Math.min(0.78f, 0.78f * (float) Math.pow(dimFraction, 1.15)));
+        if (dimmerOverlayRoot.getVisibility() != View.VISIBLE) {
+            dimmerOverlayRoot.setAlpha(0f);
+            dimmerOverlayRoot.setVisibility(View.VISIBLE);
+        }
+        dimmerOverlayRoot.animate().cancel();
+        if (animate) {
+            dimmerOverlayRoot.animate()
+                    .alpha(targetAlpha)
+                    .setDuration(110)
+                    .setInterpolator(new DecelerateInterpolator(1.2f))
+                    .start();
+        } else {
+            dimmerOverlayRoot.setAlpha(targetAlpha);
+        }
+    }
+
+    public static void applyScreenBrightness(Context context, LauncherStore store, int pct, boolean animate) {
+        int clamped = Math.max(10, Math.min(100, pct));
+        if (store != null) {
+            store.setNumber("qs_brightness", clamped);
+            if (clamped <= 65) {
+                store.setNumber("qs_brightness_night", clamped);
+            }
+        }
+        QuickSettingsOverlayService svc = sInstance;
+        if (svc != null) {
+            svc.handler.post(() -> svc.applyDimmerAlpha(clamped, animate));
+        } else if (context instanceof Activity) {
+            try {
+                Window w = ((Activity) context).getWindow();
+                if (w != null) {
+                    WindowManager.LayoutParams wlp = w.getAttributes();
+                    wlp.screenBrightness = clamped >= 100
+                            ? WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+                            : Math.max(0.08f, clamped / 100f);
+                    w.setAttributes(wlp);
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -443,6 +569,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
         hideOverlay(false);
         stopVolumeRepeat();
         hideVolumeHud(false);
+        removeDimmerOverlay();
         try {
             unregisterReceiver(tclKeyReceiver);
         } catch (Exception ignored) {}
@@ -683,6 +810,12 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                             sLastNavMs = android.os.SystemClock.uptimeMillis();
                             View cur = findFocus();
                             if (cur != null) {
+                                if ((code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT)
+                                        && cur.getTag() instanceof InlineHorizontalHandler) {
+                                    if (((InlineHorizontalHandler) cur.getTag()).onHorizontalStep(code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : -1)) {
+                                        return true;
+                                    }
+                                }
                                 View next = null;
                                 int nextId = (dir == View.FOCUS_DOWN) ? cur.getNextFocusDownId()
                                         : (dir == View.FOCUS_UP) ? cur.getNextFocusUpId()
@@ -724,6 +857,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
 
         if (store == null) store = new LauncherStore(this);
         if (sfx == null) sfx = new UiSoundEngine(this, store);
+        ensureDimmerOverlayAttached();
         View dashboard = buildDashboardView(this, store, sfx, regularFont, mediumFont, () -> hideOverlay(true));
         applyViewSoundPolicy(dashboard);
         applyViewSoundPolicy(host);
@@ -1185,6 +1319,348 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
         return buildDashboardWidget(context, store, sfx, regular, medium, false, closeOverlay);
     }
 
+    private interface InlineHorizontalHandler {
+        boolean onHorizontalStep(int delta);
+    }
+
+    private interface IntStepCallback {
+        void onValue(int value);
+    }
+
+    public static void ensureQuickSettingsRedesignDefaults(LauncherStore store) {
+        if (store == null || store.flag("qs_redesign_v2", false)) return;
+        store.set("qs_layout", "control_center");
+        store.setFlag("qs_floating", true);
+        store.setFlag("qs_borderless", true);
+        store.setFlag("qs_theme_icons", true);
+        store.setFlag("qs_live_brightness", true);
+        store.setFlag("qs_status_pills", true);
+        store.setFlag("qs_scrim", true);
+        if (store.number("qs_frost", 0) <= 0) {
+            store.setNumber("qs_frost", 45);
+        }
+        store.setFlag("qs_redesign_v2", true);
+    }
+
+    public static void applyControlCenterPreset(LauncherStore store) {
+        if (store == null) return;
+        store.set("qs_layout", "control_center");
+        store.set("qs_style", "frosted");
+        store.setNumber("qs_frost", 45);
+        store.setFlag("qs_floating", true);
+        store.setFlag("qs_borderless", true);
+        store.setFlag("qs_theme_icons", true);
+        store.setFlag("qs_live_brightness", true);
+        store.setFlag("qs_status_pills", true);
+        store.setFlag("qs_scrim", true);
+        store.setFlag("qs_redesign_v2", true);
+    }
+
+    private static synchronized void extractBackdropSeeds(android.graphics.Bitmap wp) {
+        if (wp == null || wp.isRecycled() || sLastExtractedBackdropRef == wp) return;
+        try {
+            float ratio = Math.min(1f, 48f / Math.max(1, Math.max(wp.getWidth(), wp.getHeight())));
+            int sw = Math.max(1, Math.round(wp.getWidth() * ratio));
+            int sh = Math.max(1, Math.round(wp.getHeight() * ratio));
+            android.graphics.Bitmap sample = android.graphics.Bitmap.createScaledBitmap(wp, sw, sh, true);
+            int[] pixels = new int[sw * sh];
+            sample.getPixels(pixels, 0, sw, 0, 0, sw, sh);
+            int primary = ThemePalette.seed(pixels);
+            int botStart = Math.min(sh - 1, Math.round(sh * 0.65f));
+            int botH = sh - botStart;
+            int secondary = primary;
+            if (botH > 0) {
+                int[] botPixels = new int[sw * botH];
+                sample.getPixels(botPixels, 0, sw, 0, botStart, sw, botH);
+                secondary = ThemePalette.seed(botPixels);
+            }
+            if (sample != wp) sample.recycle();
+            sCachedBackdropPrimary = primary;
+            sCachedBackdropSecondary = secondary;
+            sLastExtractedBackdropRef = wp;
+        } catch (Throwable ignored) {}
+    }
+
+    private static int[] resolveWallpaperBrightnessRamp(LauncherStore store) {
+        int primary = 0;
+        int secondary = 0;
+        String bg = store != null ? store.value("background", "app_glow") : "app_glow";
+        if ("photo".equals(bg)) {
+            if (store != null) {
+                primary = store.number("palette_seed", 0);
+                secondary = store.number("palette_secondary", 0);
+            }
+            if (primary == 0 || secondary == 0) {
+                android.graphics.Bitmap wp = LiquidGlassRenderer.getActiveBackdrop();
+                if (wp != null && !wp.isRecycled()) {
+                    extractBackdropSeeds(wp);
+                    if (primary == 0) primary = sCachedBackdropPrimary;
+                    if (secondary == 0) secondary = sCachedBackdropSecondary;
+                }
+            }
+        } else if ("forest".equals(bg)) {
+            primary = 0xFF10B981;
+            secondary = 0xFF34D399;
+        } else if ("ocean".equals(bg)) {
+            primary = 0xFF0284C7;
+            secondary = 0xFF38BDF8;
+        } else if ("midnight".equals(bg)) {
+            primary = 0xFF6366F1;
+            secondary = 0xFF818CF8;
+        } else if ("ember".equals(bg)) {
+            primary = 0xFFFF5722;
+            secondary = 0xFFFFB300;
+        } else if ("sky".equals(bg)) {
+            int hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
+            if (hour >= 5 && hour < 9) {
+                primary = 0xFFC8744B;
+                secondary = 0xFFF59E0B;
+            } else if (hour >= 9 && hour < 17) {
+                primary = 0xFF2A6FA8;
+                secondary = 0xFF38BDF8;
+            } else if (hour >= 17 && hour < 21) {
+                primary = 0xFFB85C4E;
+                secondary = 0xFFF59E0B;
+            } else {
+                primary = 0xFF34477A;
+                secondary = 0xFF60A5FA;
+            }
+        } else if ("solid_slate".equals(bg)) {
+            primary = 0xFF38BDF8;
+            secondary = 0xFF7DD3FC;
+        } else if ("solid_black".equals(bg)) {
+            primary = 0xFF3B82F6;
+            secondary = 0xFF60A5FA;
+        } else {
+            if (store != null) {
+                primary = store.number("palette_seed", 0);
+                secondary = store.number("palette_secondary", 0);
+            }
+            if (primary == 0) {
+                android.graphics.Bitmap wp = LiquidGlassRenderer.getActiveBackdrop();
+                if (wp != null && !wp.isRecycled()) {
+                    extractBackdropSeeds(wp);
+                    primary = sCachedBackdropPrimary;
+                    secondary = sCachedBackdropSecondary;
+                }
+            }
+            if (primary == 0) {
+                primary = LiquidGlassRenderer.getExtractedOverlayColor();
+            }
+        }
+        if (primary == 0) primary = 0xFF38BDF8;
+        return ThemePalette.luminousRamp(primary, secondary);
+    }
+
+    private static int resolveThemeAccent(LauncherStore store, String qsStyle) {
+        if ("adaptive".equals(qsStyle)) {
+            int ext = LiquidGlassRenderer.getExtractedOverlayColor();
+            float[] hsv = new float[3];
+            Color.colorToHSV(ext, hsv);
+            hsv[1] = Math.min(0.70f, Math.max(0.32f, hsv[1]));
+            hsv[2] = 0.96f;
+            return Color.HSVToColor(hsv);
+        }
+        if (store != null) {
+            int seed = store.number("palette_seed", 0);
+            if (seed != 0) {
+                int intensity = store.number("color_intensity", 55);
+                return ThemePalette.accent(seed, intensity);
+            }
+        }
+        return 0xFF7DD3FC;
+    }
+
+    private static int resolvePanelBaseColor(LauncherStore store, String qsStyle) {
+        if ("adaptive".equals(qsStyle)) {
+            return LiquidGlassRenderer.getExtractedOverlayColor();
+        }
+        if (store != null) {
+            int seed = store.number("palette_seed", 0);
+            if (seed != 0) {
+                int intensity = store.number("color_intensity", 55);
+                return ThemePalette.tint(seed, 0xFF141821, intensity);
+            }
+        }
+        return 0xFF111824;
+    }
+
+    private static String getCachedWeatherChip(LauncherStore store) {
+        if (store == null) return "";
+        String raw = store.value("weather_cached_data", "");
+        if (raw == null || raw.isEmpty()) return "";
+        try {
+            org.json.JSONObject obj = new org.json.JSONObject(raw);
+            if (!obj.has("current_temp")) return "";
+            int temp = Math.round((float) obj.optDouble("current_temp", Double.NaN));
+            String unit = obj.optString("unit", "°C");
+            return temp + unit;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    private static final class QsSpringLens implements Choreographer.FrameCallback {
+        final View lens;
+        final ViewGroup host;
+        final float radiusPx;
+        float x, y, w, h, rx;
+        float vx, vy, vw, vh;
+        float targetX, targetY, targetW, targetH, targetRx;
+        boolean shown, running;
+        long lastNanos;
+        int accentColor;
+        boolean active;
+
+        QsSpringLens(Context context, ViewGroup host, int accentColor, boolean active) {
+            this.host = host;
+            this.accentColor = accentColor;
+            this.active = active;
+            this.radiusPx = dp(context, 14);
+            this.rx = this.radiusPx;
+            this.targetRx = this.radiusPx;
+            this.lens = new View(context) {
+                private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF r = new RectF();
+                @Override
+                protected void onDraw(Canvas canvas) {
+                    int vwPx = getWidth();
+                    int vhPx = getHeight();
+                    if (vwPx <= 0 || vhPx <= 0) return;
+                    r.set(0, 0, vwPx, vhPx);
+                    float rad = Math.min(rx, Math.min(vwPx, vhPx) * 0.5f);
+
+                    int accRgb = accentColor & 0x00FFFFFF;
+                    p.setStyle(Paint.Style.FILL);
+                    p.setShader(new LinearGradient(
+                            0f, 0f, vwPx, vhPx,
+                            new int[]{(0x2A << 24) | accRgb, 0x22FFFFFF, (0x18 << 24) | accRgb},
+                            new float[]{0f, 0.52f, 1f},
+                            Shader.TileMode.CLAMP));
+                    canvas.drawRoundRect(r, rad, rad, p);
+
+                    p.setShader(new LinearGradient(
+                            0f, 0f, 0f, Math.max(1f, vhPx * 0.45f),
+                            0x1EFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+                    canvas.drawRoundRect(r, rad, rad, p);
+
+                    p.setStyle(Paint.Style.STROKE);
+                    float sw = Math.max(1.5f, dp(context, 1.35f));
+                    p.setStrokeWidth(sw);
+                    p.setShader(new LinearGradient(
+                            0f, 0f, vwPx, vhPx,
+                            new int[]{0xD8FFFFFF, (0x88 << 24) | accRgb, 0x98FFFFFF},
+                            new float[]{0f, 0.55f, 1f},
+                            Shader.TileMode.CLAMP));
+                    float inset = sw * 0.5f;
+                    r.inset(inset, inset);
+                    canvas.drawRoundRect(r, Math.max(0f, rad - inset), Math.max(0f, rad - inset), p);
+                    p.setShader(null);
+                }
+            };
+            this.lens.setClickable(false);
+            this.lens.setFocusable(false);
+            this.lens.setAlpha(0f);
+            this.lens.setVisibility(active ? View.VISIBLE : View.GONE);
+            this.lens.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        void moveTo(View target, float cornerRadPx, int tileAccent, boolean immediate) {
+            if (!active || target == null) return;
+            if (target.getWidth() <= 0 || target.getHeight() <= 0) {
+                target.post(() -> {
+                    if (target.isAttachedToWindow() && (immediate || target.isFocused())) {
+                        moveTo(target, cornerRadPx, tileAccent, immediate);
+                    }
+                });
+                return;
+            }
+            int lx = 0, ly = 0;
+            View cur = target;
+            while (cur != null && cur != host) {
+                lx += cur.getLeft();
+                ly += cur.getTop();
+                android.view.ViewParent vp = cur.getParent();
+                cur = (vp instanceof View) ? (View) vp : null;
+            }
+            accentColor = tileAccent;
+            targetX = lx;
+            targetY = ly;
+            targetW = target.getWidth();
+            targetH = target.getHeight();
+            targetRx = cornerRadPx;
+            if (!shown || immediate) {
+                stop();
+                x = targetX; y = targetY; w = targetW; h = targetH; rx = targetRx;
+                vx = 0f; vy = 0f; vw = 0f; vh = 0f;
+                apply();
+                lens.animate().cancel();
+                lens.setAlpha(1f);
+                shown = true;
+            } else {
+                lens.animate().cancel();
+                lens.setAlpha(1f);
+                if (!running) {
+                    running = true;
+                    lastNanos = 0L;
+                    Choreographer.getInstance().postFrameCallback(this);
+                }
+            }
+        }
+
+        private void apply() {
+            int iw = Math.max(1, Math.round(w));
+            int ih = Math.max(1, Math.round(h));
+            ViewGroup.LayoutParams lp = lens.getLayoutParams();
+            if (lp == null || lp.width != iw || lp.height != ih) {
+                lens.setLayoutParams(new FrameLayout.LayoutParams(iw, ih));
+            }
+            lens.setTranslationX(x);
+            lens.setTranslationY(y);
+            lens.invalidate();
+        }
+
+        void stop() {
+            if (running) {
+                running = false;
+                Choreographer.getInstance().removeFrameCallback(this);
+            }
+        }
+
+        @Override
+        public void doFrame(long nanos) {
+            if (!running) return;
+            float dt = lastNanos == 0L ? 0.016f : Math.min(0.032f, Math.max(0.001f, (nanos - lastNanos) * 1e-9f));
+            lastNanos = nanos;
+            float k = 420f;
+            float c = 2f * 0.88f * (float) Math.sqrt(k);
+            int steps = Math.max(1, (int) Math.ceil(dt / 0.008f));
+            float step = dt / steps;
+            for (int i = 0; i < steps; i++) {
+                vx += (-k * (x - targetX) - c * vx) * step;
+                vy += (-k * (y - targetY) - c * vy) * step;
+                vw += (-k * (w - targetW) - c * vw) * step;
+                vh += (-k * (h - targetH) - c * vh) * step;
+                x += vx * step;
+                y += vy * step;
+                w += vw * step;
+                h += vh * step;
+            }
+            rx += (targetRx - rx) * Math.min(1f, dt * 16f);
+            apply();
+            if (Math.abs(x - targetX) < 0.4f && Math.abs(y - targetY) < 0.4f
+                    && Math.abs(w - targetW) < 0.5f && Math.abs(h - targetH) < 0.5f
+                    && Math.abs(vx) < 2.5f && Math.abs(vy) < 2.5f) {
+                x = targetX; y = targetY; w = targetW; h = targetH; rx = targetRx;
+                vx = 0f; vy = 0f; vw = 0f; vh = 0f;
+                apply();
+                running = false;
+            } else {
+                Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    }
+
     public static View buildDashboardWidget(
             Context context,
             LauncherStore store,
@@ -1194,21 +1670,31 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             boolean previewMode,
             Runnable closeOverlay) {
 
+        ensureQuickSettingsRedesignDefaults(store);
+
         String qsStyle = store != null ? store.value("qs_style", "frosted") : "frosted";
-        int qsFrost = store != null ? store.number("qs_frost", 0) : 0;
-        boolean qsScrim = store != null && store.flag("qs_scrim", false);
-        String qsLayout = store != null ? store.value("qs_layout", "bento") : "bento";
+        int qsFrost = store != null ? store.number("qs_frost", 45) : 45;
+        boolean qsScrim = store == null || store.flag("qs_scrim", true);
+        String qsLayout = store != null ? store.value("qs_layout", "control_center") : "control_center";
+        boolean isControlCenter = "control_center".equals(qsLayout);
         boolean isCompact = "compact".equals(qsLayout);
         boolean isExpanded = "expanded".equals(qsLayout);
         boolean isBlade = "blade".equals(qsLayout);
         String qsPosition = store != null ? store.value("qs_position", "right") : "right";
         boolean isLeft = "left".equals(qsPosition);
 
+        boolean qsFloating = store == null || store.flag("qs_floating", true);
+        boolean qsBorderless = store == null || store.flag("qs_borderless", true);
+        boolean qsThemeIcons = store == null || store.flag("qs_theme_icons", true);
+        boolean qsLiveBrightness = store == null || store.flag("qs_live_brightness", true);
+        boolean qsStatusPills = store == null || store.flag("qs_status_pills", true);
+
+        final int themeAccent = resolveThemeAccent(store, qsStyle);
+        final int themeBaseRgb = resolvePanelBaseColor(store, qsStyle);
+
         FrameLayout scrim = new FrameLayout(context) {
             @Override
-            public void playSoundEffect(int soundConstant) {
-                // Suppress Android default sound effects
-            }
+            public void playSoundEffect(int soundConstant) {}
         };
         scrim.setSoundEffectsEnabled(false);
         if (previewMode) {
@@ -1232,13 +1718,13 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                     if (w <= 0 || h <= 0) return;
                     if (isLeft) {
                         p.setShader(new LinearGradient(0f, 0f, w, 0f,
-                                new int[]{0x7A04070D, 0x2404070D, 0x00000000},
-                                new float[]{0f, 0.55f, 1f},
+                                new int[]{0x9604060A, 0x3604060A, 0x00000000},
+                                new float[]{0f, 0.52f, 1f},
                                 Shader.TileMode.CLAMP));
                     } else {
                         p.setShader(new LinearGradient(0f, 0f, w, 0f,
-                                new int[]{0x00000000, 0x2404070D, 0x7A04070D},
-                                new float[]{0f, 0.45f, 1f},
+                                new int[]{0x00000000, 0x3604060A, 0x9604060A},
+                                new float[]{0f, 0.48f, 1f},
                                 Shader.TileMode.CLAMP));
                     }
                     canvas.drawRect(0, 0, w, h, p);
@@ -1252,16 +1738,31 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             scrim.setBackgroundColor(Color.TRANSPARENT);
         }
 
+        final boolean effectiveFloating = qsFloating || previewMode;
+        final float radiusDp = effectiveFloating ? 26f : 0f;
+        final int screenW = context.getResources().getDisplayMetrics().widthPixels;
+        final int screenH = context.getResources().getDisplayMetrics().heightPixels;
+
+        int panelW;
+        if (isExpanded) {
+            panelW = Math.min(Math.round(screenW * 0.46f), dp(context, 468));
+        } else if (isCompact) {
+            panelW = Math.min(Math.round(screenW * 0.28f), dp(context, 278));
+        } else if (isBlade) {
+            panelW = Math.min(Math.round(screenW * 0.30f), dp(context, 304));
+        } else if (isControlCenter) {
+            panelW = Math.min(Math.round(screenW * 0.35f), dp(context, 344));
+        } else {
+            panelW = Math.min(Math.round(screenW * 0.37f), dp(context, 368));
+        }
+
         LinearLayout card = new LinearLayout(context) {
             @Override
-            public void playSoundEffect(int soundConstant) {
-                // Suppress Android default sound effects
-            }
+            public void playSoundEffect(int soundConstant) {}
 
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int screenH = getResources().getDisplayMetrics().heightPixels;
-                int maxH = (isBlade && !previewMode) ? screenH : (screenH - dp(getContext(), 48));
+                int maxH = effectiveFloating ? (screenH - dp(getContext(), 40)) : screenH;
                 int mode = MeasureSpec.getMode(heightMeasureSpec);
                 int size = MeasureSpec.getSize(heightMeasureSpec);
                 if (mode == MeasureSpec.UNSPECIFIED || size > maxH) {
@@ -1282,7 +1783,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             card.setClickable(true);
         }
 
-        final float cardCornerRad = dp(context, isBlade ? (previewMode ? 24 : 0) : 28);
+        final float cardCornerRad = dp(context, radiusDp);
         if (cardCornerRad > 0f) {
             card.setOutlineProvider(new ViewOutlineProvider() {
                 @Override
@@ -1291,280 +1792,173 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                 }
             });
             card.setClipToOutline(true);
+            card.setElevation(dp(context, 22));
         }
 
-        int panelW = isExpanded ? dp(context, 580)
-                : isCompact ? dp(context, 324)
-                : isBlade ? dp(context, 395)
-                : dp(context, 456);
-
         FrameLayout.LayoutParams cardLp;
+        int vertGravity = (effectiveFloating && !isBlade) ? Gravity.CENTER_VERTICAL : Gravity.FILL_VERTICAL;
+        int heightMode = (!effectiveFloating || isBlade)
+                ? ViewGroup.LayoutParams.MATCH_PARENT
+                : ViewGroup.LayoutParams.WRAP_CONTENT;
+
         if (previewMode) {
-            int screenW = context.getResources().getDisplayMetrics().widthPixels;
             int bladePanelW = Math.min(Math.round(screenW * 0.27f), dp(context, 395));
             int stageWidth = screenW - (bladePanelW + dp(context, 28));
             int leftMargin = isLeft
                     ? dp(context, 28)
-                    : Math.max(dp(context, 28), stageWidth - panelW - dp(context, 20));
-            if (isBlade) {
-                cardLp = new FrameLayout.LayoutParams(
-                        panelW, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START | Gravity.CENTER_VERTICAL);
-                cardLp.leftMargin = leftMargin;
-                cardLp.topMargin = dp(context, 24);
-                cardLp.bottomMargin = dp(context, 24);
-                card.setBackground(buildLiquidGlassPanelDrawable(context, card, 24f, qsStyle, qsFrost));
-                card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-            } else {
-                cardLp = new FrameLayout.LayoutParams(
-                        panelW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
-                cardLp.leftMargin = leftMargin;
-                card.setBackground(buildLiquidGlassPanelDrawable(context, card, 28f, qsStyle, qsFrost));
-                card.setPadding(dp(context, 18), dp(context, 14), dp(context, 18), dp(context, 14));
-            }
+                    : Math.max(dp(context, 28), stageWidth - panelW - dp(context, 22));
+            cardLp = new FrameLayout.LayoutParams(
+                    panelW,
+                    isBlade ? ViewGroup.LayoutParams.MATCH_PARENT : ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.START | Gravity.CENTER_VERTICAL);
+            cardLp.leftMargin = leftMargin;
+            cardLp.topMargin = dp(context, 20);
+            cardLp.bottomMargin = dp(context, 20);
         } else {
-            if (isBlade) {
-                cardLp = new FrameLayout.LayoutParams(
-                        panelW, ViewGroup.LayoutParams.MATCH_PARENT,
-                        isLeft ? Gravity.START : Gravity.END);
-                cardLp.leftMargin = 0;
-                cardLp.rightMargin = 0;
-                cardLp.topMargin = 0;
-                cardLp.bottomMargin = 0;
-                card.setBackground(buildLiquidGlassPanelDrawable(context, card, 0f, qsStyle, qsFrost));
-                card.setPadding(dp(context, 16), dp(context, 14), dp(context, 16), dp(context, 14));
-            } else {
-                cardLp = new FrameLayout.LayoutParams(
-                        panelW, ViewGroup.LayoutParams.WRAP_CONTENT,
-                        (isLeft ? Gravity.START : Gravity.END) | Gravity.CENTER_VERTICAL);
-                if (isLeft) {
-                    cardLp.leftMargin = dp(context, isCompact ? 28 : 32);
-                    cardLp.rightMargin = 0;
-                } else {
-                    cardLp.rightMargin = dp(context, isCompact ? 28 : 32);
-                    cardLp.leftMargin = 0;
-                }
-                cardLp.topMargin = dp(context, 24);
-                cardLp.bottomMargin = dp(context, 24);
-                card.setBackground(buildLiquidGlassPanelDrawable(context, card, 28f, qsStyle, qsFrost));
-                card.setPadding(dp(context, 18), dp(context, 14), dp(context, 18), dp(context, 14));
+            cardLp = new FrameLayout.LayoutParams(
+                    panelW,
+                    heightMode,
+                    (isLeft ? Gravity.START : Gravity.END) | vertGravity);
+            if (effectiveFloating) {
+                if (isLeft) cardLp.leftMargin = dp(context, 22);
+                else cardLp.rightMargin = dp(context, 22);
+                cardLp.topMargin = dp(context, 20);
+                cardLp.bottomMargin = dp(context, 20);
             }
         }
+        card.setBackground(buildLiquidGlassPanelDrawable(
+                context, card, radiusDp, qsStyle, qsFrost, themeBaseRgb, themeAccent, effectiveFloating, isLeft));
+        card.setPadding(dp(context, 16), dp(context, 13), dp(context, 16), dp(context, 13));
 
-        // Header
+        // Header (Clock + Date + optional live status pills)
         LinearLayout header = new LinearLayout(context);
-        header.setOrientation(LinearLayout.VERTICAL);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(context, 2), 0, dp(context, 2), 0);
 
-        final int crumbId = View.generateViewId();
-        if (isBlade) {
-            TextView crumb = new TextView(context);
-            crumb.setId(crumbId);
-            crumb.setText("‹  Quick Settings");
-            crumb.setTypeface(medium);
-            crumb.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 19));
-            crumb.setTextColor(0xFFF8FAFC);
-            crumb.setPadding(dp(context, 4), dp(context, 2), dp(context, 4), dp(context, 12));
-            if (previewMode) {
-                crumb.setFocusable(false);
-                crumb.setClickable(false);
-            } else {
-                crumb.setFocusable(true);
-                crumb.setNextFocusLeftId(crumbId);
-                crumb.setNextFocusRightId(crumbId);
-                crumb.setNextFocusUpId(crumbId);
-                crumb.setOnClickListener(v -> {
-                    if (closeOverlay != null) closeOverlay.run();
-                });
-                crumb.setOnFocusChangeListener((v, hasFocus) -> {
-                    crumb.setTextColor(hasFocus ? 0xFFFFFFFF : 0xFFF8FAFC);
-                    v.setTranslationZ(hasFocus ? dp(context, 4) : 0f);
-                    v.animate().cancel();
-                    v.animate()
-                            .scaleX(hasFocus ? 1.02f : 1.0f)
-                            .scaleY(hasFocus ? 1.02f : 1.0f)
-                            .setDuration(160)
-                            .start();
-                    if (hasFocus && sfx != null) {
-                        int sw = context.getResources().getDisplayMetrics().widthPixels;
-                        sfx.playFocus(v, sw, sLastNavDir);
-                    }
-                });
+        LinearLayout clockCol = new LinearLayout(context);
+        clockCol.setOrientation(LinearLayout.VERTICAL);
+
+        TextClock clock = new TextClock(context);
+        clock.setFormat12Hour("h:mm a");
+        clock.setFormat24Hour("HH:mm");
+        clock.setTypeface(medium);
+        clock.setTextColor(0xFFFFFFFF);
+        clock.setIncludeFontPadding(false);
+        clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, isCompact ? 21 : 27));
+        clockCol.addView(clock);
+
+        TextView dateView = new TextView(context);
+        String dateText = new SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(new Date());
+        dateView.setText(dateText);
+        dateView.setTypeface(regular);
+        dateView.setTextColor(0xA6E2E8F0);
+        dateView.setIncludeFontPadding(false);
+        dateView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 11.5f));
+        LinearLayout.LayoutParams dateLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        dateLp.topMargin = dp(context, 3);
+        clockCol.addView(dateView, dateLp);
+
+        header.addView(clockCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (qsStatusPills) {
+            LinearLayout pillsRow = new LinearLayout(context);
+            pillsRow.setOrientation(LinearLayout.HORIZONTAL);
+            pillsRow.setGravity(Gravity.CENTER_VERTICAL);
+
+            String weatherChip = getCachedWeatherChip(store);
+            if (!weatherChip.isEmpty() && !isCompact) {
+                pillsRow.addView(buildStatusChip(context, weatherChip, 0, regular, medium));
             }
-            header.addView(crumb);
-
-            LinearLayout timeRow = new LinearLayout(context);
-            timeRow.setOrientation(LinearLayout.HORIZONTAL);
-            timeRow.setGravity(Gravity.CENTER_VERTICAL);
-            timeRow.setPadding(dp(context, 4), 0, dp(context, 4), dp(context, 4));
-
-            TextClock clock = new TextClock(context);
-            clock.setFormat12Hour("h:mm a");
-            clock.setFormat24Hour("HH:mm");
-            clock.setTypeface(medium);
-            clock.setTextColor(0xFFFFFFFF);
-            clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 26));
-            timeRow.addView(clock);
-
-            TextView dateView = new TextView(context);
-            String dateText = new SimpleDateFormat("  ·  EEE, MMM d", Locale.getDefault()).format(new Date());
-            dateView.setText(dateText);
-            dateView.setTypeface(regular);
-            dateView.setTextColor(0xB8E2E8F0);
-            dateView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 13));
-            timeRow.addView(dateView);
-
-            header.addView(timeRow);
-        } else if (isCompact) {
-            LinearLayout compHeader = new LinearLayout(context);
-            compHeader.setOrientation(LinearLayout.HORIZONTAL);
-            compHeader.setGravity(Gravity.CENTER_VERTICAL);
-
-            TextView badge = new TextView(context);
-            badge.setText("QUICK SETTINGS");
-            badge.setTypeface(medium);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 11));
-            badge.setLetterSpacing(0.14f);
-            badge.setTextColor("adaptive".equals(qsStyle) ? 0xFF93C5FD : 0xFF7DD3FC);
-            compHeader.addView(badge, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-            TextClock clock = new TextClock(context);
-            clock.setFormat12Hour("h:mm a");
-            clock.setFormat24Hour("HH:mm");
-            clock.setTypeface(medium);
-            clock.setTextColor(0xFFFFFFFF);
-            clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 18));
-            compHeader.addView(clock);
-
-            header.addView(compHeader);
-        } else {
-            LinearLayout stdHeader = new LinearLayout(context);
-            stdHeader.setOrientation(LinearLayout.HORIZONTAL);
-            stdHeader.setGravity(Gravity.CENTER_VERTICAL);
-
-            LinearLayout clockCol = new LinearLayout(context);
-            clockCol.setOrientation(LinearLayout.VERTICAL);
-
-            TextView badge = new TextView(context);
-            badge.setText(isExpanded ? "QUICK SETTINGS · CONTROL CENTER" : "QUICK SETTINGS");
-            badge.setTypeface(medium);
-            badge.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 11));
-            badge.setLetterSpacing(0.14f);
-            if ("adaptive".equals(qsStyle)) {
-                int ext = LiquidGlassRenderer.getExtractedOverlayColor();
-                float[] hsv = new float[3];
-                Color.colorToHSV(ext, hsv);
-                hsv[1] = Math.min(0.65f, hsv[1]);
-                hsv[2] = 0.96f;
-                badge.setTextColor(Color.HSVToColor(hsv));
-            } else {
-                badge.setTextColor(0xFF7DD3FC);
-            }
-            clockCol.addView(badge);
-
-            LinearLayout timeRow = new LinearLayout(context);
-            timeRow.setOrientation(LinearLayout.HORIZONTAL);
-            timeRow.setGravity(Gravity.BOTTOM);
-
-            TextClock clock = new TextClock(context);
-            clock.setFormat12Hour("h:mm a");
-            clock.setFormat24Hour("HH:mm");
-            clock.setTypeface(medium);
-            clock.setTextColor(0xFFFFFFFF);
-            clock.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 30));
-            timeRow.addView(clock);
-
-            TextView dateView = new TextView(context);
-            String dateText = new SimpleDateFormat("  ·  EEE, MMM d", Locale.getDefault()).format(new Date());
-            dateView.setText(dateText);
-            dateView.setTypeface(regular);
-            dateView.setTextColor(0xB8E2E8F0);
-            dateView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 14));
-            LinearLayout.LayoutParams dateLp = new LinearLayout.LayoutParams(
+            boolean netConnected = isNetworkConnected(context);
+            String netLabel = getNetworkChipLabel(context);
+            View netChip = buildStatusChip(context, netLabel, netConnected ? 0xFF34D399 : 0xFFFBBF24, regular, medium);
+            LinearLayout.LayoutParams netLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            dateLp.bottomMargin = dp(context, 3);
-            timeRow.addView(dateView, dateLp);
+            if (pillsRow.getChildCount() > 0) netLp.leftMargin = dp(context, 6);
+            pillsRow.addView(netChip, netLp);
 
-            LinearLayout.LayoutParams timeRowLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            timeRowLp.topMargin = dp(context, 2);
-            clockCol.addView(timeRow, timeRowLp);
-
-            stdHeader.addView(clockCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-            header.addView(stdHeader);
+            header.addView(pillsRow, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
 
-        // Subtle crystal divider
+        // Delicate crystal hairline divider
         View divider = new View(context);
-        divider.setBackgroundColor(0x33FFFFFF);
+        divider.setBackgroundColor(0x22FFFFFF);
         LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(2, dp(context, 1)));
-        divLp.topMargin = dp(context, isCompact ? 10 : 12);
-        divLp.bottomMargin = dp(context, isCompact ? 8 : 10);
+                ViewGroup.LayoutParams.MATCH_PARENT, Math.max(1, dp(context, 0.8f)));
+        divLp.topMargin = dp(context, 10);
+        divLp.bottomMargin = dp(context, 10);
 
-        // Build the Quick Settings Tiles
         final Runnable safeClose = closeOverlay != null ? closeOverlay : () -> {};
         String wifiSubtitle = getWifiStatusSummary(context);
-        List<TileSpec> specs = new ArrayList<>();
-        specs.add(new TileSpec("settings", "All Settings", "System & device", 0xFF38BDF8, () -> {
+
+        TileSpec specSettings = new TileSpec("settings", "All Settings", "System & device", 0xFF38BDF8, () -> {
             safeClose.run();
             launchSystemSettings(context, Settings.ACTION_SETTINGS);
-        }));
-        specs.add(new TileSpec("sliders", "Picture & Sound", "TV Quick Menu", 0xFFA78BFA, () -> {
+        });
+        TileSpec specPicture = new TileSpec("sliders", "Picture & Sound", "TV Quick Menu", 0xFFA78BFA, () -> {
             safeClose.run();
             new Handler(Looper.getMainLooper()).postDelayed(() -> launchTclQuickMenuOrDisplay(context), 80);
-        }));
-        specs.add(new TileSpec("wifi", "Wi-Fi & Network", wifiSubtitle, 0xFF34D399, () -> {
+        });
+        TileSpec specWifi = new TileSpec("wifi", "Wi-Fi & Network", wifiSubtitle, 0xFF34D399, () -> {
             safeClose.run();
             launchSystemSettings(context, Settings.ACTION_WIFI_SETTINGS, Settings.ACTION_WIRELESS_SETTINGS);
-        }));
-        specs.add(new TileSpec("bluetooth", "Bluetooth & Remote", "Accessories", 0xFF60A5FA, () -> {
+        });
+        TileSpec specBluetooth = new TileSpec("bluetooth", "Bluetooth & Remote", "Accessories", 0xFF60A5FA, () -> {
             safeClose.run();
             launchSystemSettings(context,
                     Settings.ACTION_BLUETOOTH_SETTINGS,
                     "com.google.android.tv.settings.ACCESSORIES",
                     Settings.ACTION_SETTINGS);
-        }));
-        specs.add(new TileSpec("display", "Display & Audio", "Screen & sound", 0xFFFBBF24, () -> {
+        });
+        TileSpec specDisplay = new TileSpec("display", "Display & Audio", "Screen & sound", 0xFFFBBF24, () -> {
             safeClose.run();
             launchSystemSettings(context,
                     Settings.ACTION_DISPLAY_SETTINGS,
                     "android.settings.PICTURE_SETTINGS",
                     Settings.ACTION_SOUND_SETTINGS,
                     Settings.ACTION_SETTINGS);
-        }));
-        specs.add(new TileSpec("hdmi", "TV Inputs", "HDMI & sources", 0xFFF472B6, () -> {
+        });
+        TileSpec specHdmi = new TileSpec("hdmi", "TV Inputs", "HDMI & sources", 0xFFF472B6, () -> {
             safeClose.run();
             launchTvInputs(context);
-        }));
-        specs.add(new TileSpec("luma", "Luma Settings", "Themes & glass", 0xFF2DD4BF, () -> {
+        });
+        TileSpec specLuma = new TileSpec("luma", "Luma Settings", "Themes & glass", 0xFF2DD4BF, () -> {
             safeClose.run();
             launchLumaAction(context, EXTRA_OPEN_LUMA_SETTINGS);
-        }));
-        specs.add(new TileSpec("moon", "Screensaver", "Ambient clock", 0xFF818CF8, () -> {
+        });
+        TileSpec specScreensaver = new TileSpec("moon", "Screensaver", "Ambient clock", 0xFF818CF8, () -> {
             safeClose.run();
             launchLumaAction(context, EXTRA_OPEN_SCREENSAVER);
-        }));
-        if (isExpanded) {
-            specs.add(new TileSpec("power", "Sleep & Power", "TV standby & timer", 0xFFF87171, () -> {
-                safeClose.run();
-                launchSystemSettings(context, "android.settings.DATE_SETTINGS", Settings.ACTION_SETTINGS);
-            }));
-        }
+        });
+        TileSpec specPower = new TileSpec("power", "Sleep & Power", "Standby & timer", 0xFFF87171, () -> {
+            safeClose.run();
+            launchSystemSettings(context, "android.settings.DATE_SETTINGS", Settings.ACTION_SETTINGS);
+        });
 
-        final boolean isCompactLayout = isCompact;
+        List<TileSpec> specs = new ArrayList<>();
+        specs.add(specSettings);
+        specs.add(specPicture);
+        specs.add(specWifi);
+        specs.add(specBluetooth);
+        specs.add(specDisplay);
+        specs.add(specHdmi);
+        specs.add(specLuma);
+        specs.add(specScreensaver);
+        if (isExpanded) specs.add(specPower);
+
         ScrollView scroll = new ScrollView(context) {
             @Override
-            public void playSoundEffect(int soundConstant) {
-                // Suppress Android default sound effects
-            }
+            public void playSoundEffect(int soundConstant) {}
 
             @Override
             protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
                 int mode = MeasureSpec.getMode(heightMeasureSpec);
                 if (mode != MeasureSpec.EXACTLY) {
-                    int screenH = getResources().getDisplayMetrics().heightPixels;
-                    int maxAllowedH = (isBlade && !previewMode) ? screenH : (screenH - dp(getContext(), 48));
-                    int reserved = dp(getContext(), isCompactLayout ? 135 : 155);
-                    int maxScrollH = Math.max(dp(getContext(), 180), maxAllowedH - reserved);
+                    int maxAllowedH = effectiveFloating ? (screenH - dp(getContext(), 40)) : screenH;
+                    int maxScrollH = Math.max(dp(getContext(), 220), maxAllowedH - dp(getContext(), 28));
                     int size = MeasureSpec.getSize(heightMeasureSpec);
                     if (mode == MeasureSpec.UNSPECIFIED || size > maxScrollH) {
                         heightMeasureSpec = MeasureSpec.makeMeasureSpec(maxScrollH, MeasureSpec.AT_MOST);
@@ -1576,7 +1970,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             @Override
             protected int computeScrollDeltaToGetChildRectOnScreen(Rect rect) {
                 if (getChildCount() == 0 || rect == null) return 0;
-                int padding = dp(getContext(), 16);
+                int padding = dp(getContext(), 14);
                 Rect padded = new Rect(rect);
                 padded.top = Math.max(0, padded.top - padding);
                 padded.bottom = Math.min(getChildAt(0).getHeight(), padded.bottom + padding);
@@ -1589,152 +1983,269 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
         scroll.setClipChildren(false);
         scroll.setClipToPadding(false);
 
+        FrameLayout lensStage = new FrameLayout(context) {
+            @Override
+            protected void onDetachedFromWindow() {
+                Object tag = getTag();
+                if (tag instanceof QsSpringLens) ((QsSpringLens) tag).stop();
+                super.onDetachedFromWindow();
+            }
+        };
+        lensStage.setClipChildren(false);
+        lensStage.setClipToPadding(false);
+
+        final QsSpringLens springLens = new QsSpringLens(context, lensStage, themeAccent, qsBorderless);
+        lensStage.setTag(springLens);
+
         LinearLayout contentBox = new LinearLayout(context);
         contentBox.setOrientation(LinearLayout.VERTICAL);
         contentBox.setClipChildren(false);
         contentBox.setClipToPadding(false);
-        contentBox.setPadding(dp(context, 4), dp(context, 2), dp(context, 4), dp(context, 16));
+        contentBox.setPadding(dp(context, 2), 0, dp(context, 2), dp(context, 2));
 
-        // Unpinned header and divider inside contentBox so the entire view scrolls naturally
         contentBox.addView(header, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         contentBox.addView(divider, divLp);
 
-        List<View> tileViews = new ArrayList<>();
+        List<View> focusOrder = new ArrayList<>();
+        List<List<View>> navRows = new ArrayList<>();
 
-        if (isCompact) {
+        View brightnessCard = null;
+        if (qsLiveBrightness) {
+            brightnessCard = buildBrightnessControlView(
+                    context, store, sfx, regular, medium, qsStyle, qsFrost, qsBorderless, springLens, previewMode);
+            brightnessCard.setId(View.generateViewId());
+        }
+
+        if (isControlCenter) {
+            TileSpec[] heroSpecs = {specPicture, specHdmi, specWifi, specScreensaver};
+            int gap = dp(context, 8);
+            for (int r = 0; r < 2; r++) {
+                LinearLayout rowLayout = new LinearLayout(context);
+                rowLayout.setOrientation(LinearLayout.HORIZONTAL);
+                rowLayout.setClipChildren(false);
+                rowLayout.setClipToPadding(false);
+                List<View> navRow = new ArrayList<>();
+                for (int c = 0; c < 2; c++) {
+                    TileSpec sp = heroSpecs[r * 2 + c];
+                    int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                    View tile = buildTileView(
+                            context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                            false, true, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
+                    tile.setId(View.generateViewId());
+                    focusOrder.add(tile);
+                    navRow.add(tile);
+                    LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, dp(context, 56), 1f);
+                    if (c == 0) tlp.rightMargin = gap / 2;
+                    else tlp.leftMargin = gap / 2;
+                    rowLayout.addView(tile, tlp);
+                }
+                navRows.add(navRow);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                if (r > 0) rlp.topMargin = gap;
+                contentBox.addView(rowLayout, rlp);
+            }
+
+            if (brightnessCard != null) {
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 56));
+                blp.topMargin = dp(context, 9);
+                contentBox.addView(brightnessCard, blp);
+                focusOrder.add(brightnessCard);
+                List<View> brightRow = new ArrayList<>();
+                brightRow.add(brightnessCard);
+                navRows.add(brightRow);
+            }
+
+            TextView secHdr = new TextView(context);
+            secHdr.setText("SYSTEM & LUMA");
+            secHdr.setTypeface(medium);
+            secHdr.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 9.5f));
+            secHdr.setLetterSpacing(0.14f);
+            secHdr.setTextColor(0x78E2E8F0);
+            LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            shLp.leftMargin = dp(context, 6);
+            shLp.topMargin = dp(context, 9);
+            shLp.bottomMargin = dp(context, 4);
+            contentBox.addView(secHdr, shLp);
+
+            TileSpec[] listSpecs = {specSettings, specDisplay, specBluetooth, specLuma};
+            for (int i = 0; i < listSpecs.length; i++) {
+                TileSpec sp = listSpecs[i];
+                int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                View row = buildTileView(
+                        context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                        true, false, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
+                row.setId(View.generateViewId());
+                focusOrder.add(row);
+                List<View> single = new ArrayList<>();
+                single.add(row);
+                navRows.add(single);
+                LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 44));
+                if (i > 0) rlp.topMargin = dp(context, 2);
+                contentBox.addView(row, rlp);
+            }
+        } else if (isCompact) {
+            if (brightnessCard != null) {
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 54));
+                blp.bottomMargin = dp(context, 6);
+                contentBox.addView(brightnessCard, blp);
+                focusOrder.add(brightnessCard);
+                List<View> br = new ArrayList<>(); br.add(brightnessCard); navRows.add(br);
+            }
             int[] compactIndices = {0, 1, 2, 5, 6, 7};
             for (int i = 0; i < compactIndices.length; i++) {
-                TileSpec spec = specs.get(compactIndices[i]);
-                View tile = buildTileView(context, spec, sfx, regular, medium, qsStyle, qsFrost, true, previewMode);
+                TileSpec sp = specs.get(compactIndices[i]);
+                int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                View tile = buildTileView(
+                        context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                        true, false, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
                 tile.setId(View.generateViewId());
-                tileViews.add(tile);
-
+                focusOrder.add(tile);
+                List<View> single = new ArrayList<>(); single.add(tile); navRows.add(single);
                 LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 52));
-                if (i > 0) tileLp.topMargin = dp(context, 7);
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 44));
+                if (i > 0) tileLp.topMargin = dp(context, 4);
                 contentBox.addView(tile, tileLp);
-            }
-            for (int i = 0; i < tileViews.size(); i++) {
-                View v = tileViews.get(i);
-                v.setNextFocusLeftId(v.getId());
-                v.setNextFocusRightId(v.getId());
-                v.setNextFocusUpId(i > 0 ? tileViews.get(i - 1).getId() : v.getId());
-                v.setNextFocusDownId(i < tileViews.size() - 1 ? tileViews.get(i + 1).getId() : v.getId());
             }
         } else if (isBlade) {
+            if (brightnessCard != null) {
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 50));
+                blp.bottomMargin = dp(context, 6);
+                contentBox.addView(brightnessCard, blp);
+                focusOrder.add(brightnessCard);
+                List<View> br = new ArrayList<>(); br.add(brightnessCard); navRows.add(br);
+            }
+            int rowH = brightnessCard != null ? dp(context, 42) : dp(context, 45);
+            int rowGap = brightnessCard != null ? dp(context, 2) : dp(context, 3);
             for (int i = 0; i < specs.size() && i < 8; i++) {
-                TileSpec spec = specs.get(i);
-                View tile = buildTileView(context, spec, sfx, regular, medium, qsStyle, qsFrost, true, previewMode);
+                TileSpec sp = specs.get(i);
+                int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                View tile = buildTileView(
+                        context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                        true, false, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
                 tile.setId(View.generateViewId());
-                tileViews.add(tile);
-
+                focusOrder.add(tile);
+                List<View> single = new ArrayList<>(); single.add(tile); navRows.add(single);
                 LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 52));
-                if (i > 0) tileLp.topMargin = dp(context, 7);
+                        ViewGroup.LayoutParams.MATCH_PARENT, rowH);
+                if (i > 0) tileLp.topMargin = rowGap;
                 contentBox.addView(tile, tileLp);
             }
-            for (int i = 0; i < tileViews.size(); i++) {
-                View v = tileViews.get(i);
-                v.setNextFocusLeftId(v.getId());
-                v.setNextFocusRightId(v.getId());
-                v.setNextFocusUpId(i > 0 ? tileViews.get(i - 1).getId() : (previewMode ? v.getId() : crumbId));
-                v.setNextFocusDownId(i < tileViews.size() - 1 ? tileViews.get(i + 1).getId() : v.getId());
-            }
-            if (!tileViews.isEmpty() && !previewMode) {
-                View crumb = header.findViewById(crumbId);
-                if (crumb != null) {
-                    crumb.setNextFocusDownId(tileViews.get(0).getId());
-                }
-            }
         } else if (isExpanded) {
-            int gap = dp(context, 10);
+            if (brightnessCard != null) {
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 54));
+                blp.bottomMargin = dp(context, 8);
+                contentBox.addView(brightnessCard, blp);
+                focusOrder.add(brightnessCard);
+                List<View> br = new ArrayList<>(); br.add(brightnessCard); navRows.add(br);
+            }
+            int gap = dp(context, 8);
             for (int row = 0; row < 3; row++) {
                 LinearLayout rowLayout = new LinearLayout(context);
                 rowLayout.setOrientation(LinearLayout.HORIZONTAL);
                 rowLayout.setClipChildren(false);
                 rowLayout.setClipToPadding(false);
-
+                List<View> navRow = new ArrayList<>();
                 for (int col = 0; col < 3; col++) {
-                    int idx = row * 3 + col;
-                    TileSpec spec = specs.get(idx);
-                    View tile = buildTileView(context, spec, sfx, regular, medium, qsStyle, qsFrost, false, previewMode);
+                    TileSpec sp = specs.get(row * 3 + col);
+                    int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                    View tile = buildTileView(
+                            context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                            false, true, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
                     tile.setId(View.generateViewId());
-                    tileViews.add(tile);
-
-                    LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
-                            0, dp(context, 80), 1f);
+                    focusOrder.add(tile);
+                    navRow.add(tile);
+                    LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(0, dp(context, 72), 1f);
                     if (col == 0) tileLp.rightMargin = gap / 2;
                     else if (col == 1) { tileLp.leftMargin = gap / 2; tileLp.rightMargin = gap / 2; }
                     else tileLp.leftMargin = gap / 2;
                     rowLayout.addView(tile, tileLp);
                 }
-
+                navRows.add(navRow);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 if (row > 0) rowLp.topMargin = gap;
                 contentBox.addView(rowLayout, rowLp);
             }
-            for (int i = 0; i < tileViews.size(); i++) {
-                int r = i / 3;
-                int c = i % 3;
-                View v = tileViews.get(i);
-                v.setNextFocusLeftId(c > 0 ? tileViews.get(i - 1).getId() : v.getId());
-                v.setNextFocusRightId(c < 2 ? tileViews.get(i + 1).getId() : v.getId());
-                v.setNextFocusUpId(r > 0 ? tileViews.get(i - 3).getId() : v.getId());
-                v.setNextFocusDownId(r < 2 ? tileViews.get(i + 3).getId() : v.getId());
-            }
         } else {
-            int gap = dp(context, 12);
+            if (brightnessCard != null) {
+                LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 54));
+                blp.bottomMargin = dp(context, 8);
+                contentBox.addView(brightnessCard, blp);
+                focusOrder.add(brightnessCard);
+                List<View> br = new ArrayList<>(); br.add(brightnessCard); navRows.add(br);
+            }
+            int gap = dp(context, 9);
+            int cardH = brightnessCard != null ? dp(context, 64) : dp(context, 76);
             for (int row = 0; row < 4; row++) {
                 LinearLayout rowLayout = new LinearLayout(context);
                 rowLayout.setOrientation(LinearLayout.HORIZONTAL);
                 rowLayout.setClipChildren(false);
                 rowLayout.setClipToPadding(false);
-
+                List<View> navRow = new ArrayList<>();
                 for (int col = 0; col < 2; col++) {
-                    int idx = row * 2 + col;
-                    TileSpec spec = specs.get(idx);
-                    View tile = buildTileView(context, spec, sfx, regular, medium, qsStyle, qsFrost, false, previewMode);
+                    TileSpec sp = specs.get(row * 2 + col);
+                    int tileAcc = qsThemeIcons ? themeAccent : sp.accentColor;
+                    View tile = buildTileView(
+                            context, sp, sfx, regular, medium, qsStyle, qsFrost,
+                            false, true, qsBorderless, qsThemeIcons, tileAcc, springLens, previewMode);
                     tile.setId(View.generateViewId());
-                    tileViews.add(tile);
-
-                    LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(
-                            0, dp(context, 84), 1f);
+                    focusOrder.add(tile);
+                    navRow.add(tile);
+                    LinearLayout.LayoutParams tileLp = new LinearLayout.LayoutParams(0, cardH, 1f);
                     if (col == 0) tileLp.rightMargin = gap / 2;
                     else tileLp.leftMargin = gap / 2;
                     rowLayout.addView(tile, tileLp);
                 }
-
+                navRows.add(navRow);
                 LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
                 if (row > 0) rowLp.topMargin = gap;
                 contentBox.addView(rowLayout, rowLp);
             }
-            for (int i = 0; i < tileViews.size(); i++) {
-                int r = i / 2;
-                int c = i % 2;
-                View v = tileViews.get(i);
-                v.setNextFocusLeftId(c == 1 ? tileViews.get(i - 1).getId() : v.getId());
-                v.setNextFocusRightId(c == 0 ? tileViews.get(i + 1).getId() : v.getId());
-                v.setNextFocusUpId(r > 0 ? tileViews.get(i - 2).getId() : v.getId());
-                v.setNextFocusDownId(r < 3 ? tileViews.get(i + 2).getId() : v.getId());
+        }
+
+        for (int r = 0; r < navRows.size(); r++) {
+            List<View> row = navRows.get(r);
+            for (int c = 0; c < row.size(); c++) {
+                View v = row.get(c);
+                v.setNextFocusLeftId(c > 0 ? row.get(c - 1).getId() : v.getId());
+                v.setNextFocusRightId(c + 1 < row.size() ? row.get(c + 1).getId() : v.getId());
+                if (r > 0) {
+                    List<View> upRow = navRows.get(r - 1);
+                    int upIdx = Math.min(upRow.size() - 1, Math.round((float) c * Math.max(0, upRow.size() - 1) / Math.max(1, row.size() - 1)));
+                    v.setNextFocusUpId(upRow.get(upIdx).getId());
+                } else {
+                    v.setNextFocusUpId(v.getId());
+                }
+                if (r + 1 < navRows.size()) {
+                    List<View> dnRow = navRows.get(r + 1);
+                    int dnIdx = Math.min(dnRow.size() - 1, Math.round((float) c * Math.max(0, dnRow.size() - 1) / Math.max(1, row.size() - 1)));
+                    v.setNextFocusDownId(dnRow.get(dnIdx).getId());
+                } else {
+                    v.setNextFocusDownId(v.getId());
+                }
             }
         }
 
-        scroll.addView(contentBox, new FrameLayout.LayoutParams(
+        lensStage.addView(springLens.lens, new FrameLayout.LayoutParams(0, 0));
+        lensStage.addView(contentBox, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        scroll.addView(lensStage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        LinearLayout.LayoutParams scrollLp;
-        if (isBlade) {
-            scrollLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f);
-        } else {
-            scrollLp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        }
+        LinearLayout.LayoutParams scrollLp = (!effectiveFloating || isBlade)
+                ? new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+                : new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         card.addView(scroll, scrollLp);
-
         scrim.addView(card, cardLp);
 
         QuickSettingsOverlayService svc = sInstance;
@@ -1742,30 +2253,402 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             svc.panelCard = card;
         }
 
-        if (!previewMode) {
-            // Entrance animation
-            float slideDist = isLeft ? -dp(context, 56) : dp(context, 56);
+        if (previewMode) {
+            if (!focusOrder.isEmpty()) {
+                final View sample = focusOrder.get(0);
+                final float sampleRad = dp(context, (isControlCenter || isExpanded || (!isBlade && !isCompact)) ? 15f : 13f);
+                if (qsBorderless) {
+                    sample.post(() -> springLens.moveTo(sample, sampleRad, themeAccent, true));
+                } else if (sample.getBackground() instanceof TileGlassDrawable) {
+                    ((TileGlassDrawable) sample.getBackground()).setFocused(true);
+                }
+            }
+        } else {
+            float slideDist = isLeft ? -dp(context, 48) : dp(context, 48);
             card.setTranslationX(slideDist);
             card.setAlpha(0f);
             card.animate()
                     .translationX(0f)
                     .alpha(1f)
-                    .setDuration(230)
-                    .setInterpolator(new OvershootInterpolator(0.85f))
+                    .setDuration(220)
+                    .setInterpolator(new DecelerateInterpolator(1.7f))
                     .withEndAction(() -> {
                         card.invalidate();
-                        for (View tv : tileViews) tv.invalidate();
+                        for (View tv : focusOrder) tv.invalidate();
                     })
                     .start();
 
-            if (!tileViews.isEmpty()) {
-                final View firstTile = tileViews.get(0);
+            if (!focusOrder.isEmpty()) {
+                final View firstTile = focusOrder.get(0);
                 firstTile.post(firstTile::requestFocus);
             }
         }
 
         applyViewSoundPolicy(scrim);
         return scrim;
+    }
+
+    private static View buildStatusChip(Context context, String text, int dotColor, Typeface regular, Typeface medium) {
+        LinearLayout chip = new LinearLayout(context);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(dp(context, 8), dp(context, 4), dp(context, 8), dp(context, 4));
+        chip.setBackground(new Drawable() {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF r = new RectF();
+            @Override
+            public void draw(Canvas canvas) {
+                r.set(getBounds());
+                float rad = r.height() * 0.5f;
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(0x1EFFFFFF);
+                canvas.drawRoundRect(r, rad, rad, p);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(Math.max(1f, dp(context, 0.8f)));
+                p.setColor(0x28FFFFFF);
+                r.inset(0.5f, 0.5f);
+                canvas.drawRoundRect(r, Math.max(0f, rad - 0.5f), Math.max(0f, rad - 0.5f), p);
+            }
+            @Override public void setAlpha(int a) {}
+            @Override public void setColorFilter(ColorFilter cf) {}
+            @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+        });
+        if (dotColor != 0) {
+            View dot = new View(context);
+            dot.setBackground(new Drawable() {
+                private final Paint dpPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                @Override
+                public void draw(Canvas c) {
+                    dpPaint.setColor(dotColor);
+                    float cx = getBounds().exactCenterX(), cy = getBounds().exactCenterY();
+                    c.drawCircle(cx, cy, Math.min(cx, cy), dpPaint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            });
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(context, 6), dp(context, 6));
+            dlp.rightMargin = dp(context, 5);
+            chip.addView(dot, dlp);
+        }
+        TextView tv = new TextView(context);
+        tv.setText(text);
+        tv.setTypeface(medium);
+        tv.setIncludeFontPadding(false);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 10.5f));
+        tv.setTextColor(0xE8F8FAFC);
+        chip.addView(tv);
+        return chip;
+    }
+
+    private static void drawSunVectorIcon(Canvas c, int w, int h, int color, Paint p) {
+        p.reset();
+        p.setAntiAlias(true);
+        p.setColor(color);
+        p.setStyle(Paint.Style.STROKE);
+        float size = Math.min(w, h);
+        float sw = Math.max(1.8f, size * 0.088f);
+        p.setStrokeWidth(sw);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        float cx = w * 0.5f;
+        float cy = h * 0.5f;
+        c.drawCircle(cx, cy, size * 0.205f, p);
+        float rIn = size * 0.335f;
+        float rOut = size * 0.445f;
+        for (int i = 0; i < 8; i++) {
+            double ang = i * (Math.PI / 4.0);
+            float cos = (float) Math.cos(ang);
+            float sin = (float) Math.sin(ang);
+            c.drawLine(cx + cos * rIn, cy + sin * rIn, cx + cos * rOut, cy + sin * rOut, p);
+        }
+    }
+
+    private static View buildBrightnessControlView(
+            Context context,
+            LauncherStore store,
+            UiSoundEngine sfx,
+            Typeface regular,
+            Typeface medium,
+            String qsStyle,
+            int qsFrost,
+            boolean borderless,
+            QsSpringLens springLens,
+            boolean previewMode) {
+
+        final int[] ramp = resolveWallpaperBrightnessRamp(store);
+        final int startCol = ramp[0];
+        final int midCol = ramp[1];
+        final int shoulderCol = ramp[2];
+        final int tipCol = ramp[3];
+        final int labelCol = ramp[4];
+
+        final int savedPct = store != null ? Math.max(10, Math.min(100, store.number("qs_brightness", 100))) : 100;
+        final int[] brightPct = new int[]{savedPct};
+        final float[] animPct = new float[]{savedPct};
+        final android.animation.ValueAnimator[] barAnimRef = new android.animation.ValueAnimator[1];
+        final float cornerRad = dp(context, 15f);
+
+        LinearLayout card = new LinearLayout(context) {
+            @Override
+            public void playSoundEffect(int soundConstant) {}
+
+            @Override
+            protected void onDetachedFromWindow() {
+                if (barAnimRef[0] != null) {
+                    barAnimRef[0].cancel();
+                    barAnimRef[0] = null;
+                }
+                super.onDetachedFromWindow();
+            }
+        };
+        card.setSoundEffectsEnabled(false);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setClipChildren(false);
+        card.setClipToPadding(false);
+        card.setPadding(dp(context, 13), dp(context, 7), dp(context, 13), dp(context, 6));
+        if (previewMode) {
+            card.setFocusable(false);
+            card.setClickable(false);
+        } else {
+            card.setFocusable(true);
+            card.setFocusableInTouchMode(true);
+            card.setClickable(true);
+        }
+
+        final TileGlassDrawable bg = new TileGlassDrawable(context, card, midCol, qsStyle, qsFrost, borderless, true, cornerRad);
+        card.setBackground(bg);
+
+        LinearLayout headerRow = new LinearLayout(context);
+        headerRow.setOrientation(LinearLayout.HORIZONTAL);
+        headerRow.setGravity(Gravity.CENTER_VERTICAL);
+        headerRow.setClipChildren(false);
+
+        final View sunIcon = new View(context) {
+            private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+            @Override
+            protected void onDraw(Canvas canvas) {
+                super.onDraw(canvas);
+                int iconCol = card.isFocused() ? blendRgb(labelCol, 0xFFFFFFFF, 0.22f) : labelCol;
+                drawSunVectorIcon(canvas, getWidth(), getHeight(), iconCol, p);
+            }
+        };
+        LinearLayout.LayoutParams sunLp = new LinearLayout.LayoutParams(dp(context, 17), dp(context, 17));
+        sunLp.rightMargin = dp(context, 8);
+        headerRow.addView(sunIcon, sunLp);
+
+        TextView label = new TextView(context);
+        label.setText("Ambient Dim");
+        label.setTypeface(medium);
+        label.setIncludeFontPadding(false);
+        label.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 12.5f));
+        label.setTextColor(0xF2F8FAFC);
+        headerRow.addView(label);
+
+        final TextView hintView = new TextView(context);
+        hintView.setText(brightPct[0] <= 55 ? "  ·  ◀ ▶ Adjust · OK Full" : "  ·  ◀ ▶ Adjust · OK Dim");
+        hintView.setTypeface(regular);
+        hintView.setIncludeFontPadding(false);
+        hintView.setSingleLine(true);
+        hintView.setEllipsize(TextUtils.TruncateAt.END);
+        hintView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 9.8f));
+        hintView.setTextColor(0xB4E2E8F0);
+        hintView.setAlpha(0f);
+        headerRow.addView(hintView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        final TextView pctView = new TextView(context);
+        pctView.setTypeface(medium);
+        pctView.setIncludeFontPadding(false);
+        pctView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 12.5f));
+        pctView.setText(brightPct[0] + "%");
+        pctView.setTextColor(labelCol);
+        headerRow.addView(pctView);
+
+        card.addView(headerRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        final View barView = new View(context) {
+            private final Paint trackPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint rimPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint glowPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final RectF trackRect = new RectF();
+            private final RectF fillRect = new RectF();
+            private final Path clipPath = new Path();
+
+            @Override
+            protected void onDraw(Canvas canvas) {
+                int w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0) return;
+
+                float trackH = dp(context, 10f);
+                float top = (h - trackH) * 0.5f;
+                float cy = h * 0.5f;
+                float rad = trackH * 0.5f;
+                trackRect.set(0f, top, w, top + trackH);
+
+                // 1. Recessed dark glass groove
+                trackPaint.setStyle(Paint.Style.FILL);
+                trackPaint.setShader(new LinearGradient(
+                        0f, top, 0f, top + trackH,
+                        0x6E070A12, 0x42182030, Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(trackRect, rad, rad, trackPaint);
+                trackPaint.setShader(null);
+
+                // 2. Subtle groove inner rim
+                float rimW = Math.max(1f, dp(context, 0.85f));
+                rimPaint.setStyle(Paint.Style.STROKE);
+                rimPaint.setStrokeWidth(rimW);
+                rimPaint.setShader(new LinearGradient(
+                        0f, top, 0f, top + trackH,
+                        0x2CFFFFFF, 0x16FFFFFF, Shader.TileMode.CLAMP));
+                RectF rimR = new RectF(trackRect);
+                rimR.inset(rimW * 0.5f, rimW * 0.5f);
+                canvas.drawRoundRect(rimR, Math.max(0f, rad - rimW * 0.5f), Math.max(0f, rad - rimW * 0.5f), rimPaint);
+                rimPaint.setShader(null);
+
+                float inset = Math.max(1f, dp(context, 1.0f));
+                float innerH = Math.max(2f, trackH - inset * 2f);
+                float innerRad = innerH * 0.5f;
+                float maxFillW = Math.max(innerH, w - inset * 2f);
+                float fraction = Math.max(0f, Math.min(1f, animPct[0] / 100f));
+                float fillW = Math.max(innerH, maxFillW * fraction);
+                float fillRight = Math.min(w - inset, inset + fillW);
+                fillRect.set(inset, top + inset, fillRight, top + trackH - inset);
+
+                // 3. Soft vertical ambient bloom around the white-hot leading tip
+                float tipX = fillRight - innerRad;
+                float auraR = Math.max(1f, trackH * 0.92f);
+                glowPaint.setStyle(Paint.Style.FILL);
+                glowPaint.setShader(new RadialGradient(
+                        tipX, cy, auraR,
+                        new int[]{(tipCol & 0x00FFFFFF) | 0x38000000, (midCol & 0x00FFFFFF) | 0x1C000000, 0x00000000},
+                        new float[]{0f, 0.52f, 1f},
+                        Shader.TileMode.CLAMP));
+                canvas.drawCircle(tipX, cy, auraR, glowPaint);
+                glowPaint.setShader(null);
+
+                // 4. Optical light spill bleeding forward into the dark track past the glowing tip
+                canvas.save();
+                clipPath.reset();
+                clipPath.addRoundRect(trackRect, rad, rad, Path.Direction.CW);
+                canvas.clipPath(clipPath);
+                float spillR = Math.max(1f, dp(context, 17f));
+                glowPaint.setShader(new RadialGradient(
+                        fillRight - innerRad * 0.35f, cy, spillR,
+                        new int[]{(shoulderCol & 0x00FFFFFF) | 0x76000000, (midCol & 0x00FFFFFF) | 0x28000000, 0x00000000},
+                        new float[]{0f, 0.44f, 1f},
+                        Shader.TileMode.CLAMP));
+                canvas.drawCircle(fillRight - innerRad * 0.35f, cy, spillR, glowPaint);
+                glowPaint.setShader(null);
+                canvas.restore();
+
+                // 5. Main 4-stop luminous wallpaper-extracted filament gradient
+                fillPaint.setStyle(Paint.Style.FILL);
+                fillPaint.setShader(new LinearGradient(
+                        inset, 0f, fillRight, 0f,
+                        new int[]{startCol, midCol, shoulderCol, tipCol},
+                        new float[]{0f, 0.46f, 0.84f, 1.0f},
+                        Shader.TileMode.CLAMP));
+                canvas.drawRoundRect(fillRect, innerRad, innerRad, fillPaint);
+
+                // 6. Subtle cylindrical top sheen + incandescent tip core inside the filament
+                canvas.save();
+                clipPath.reset();
+                clipPath.addRoundRect(fillRect, innerRad, innerRad, Path.Direction.CW);
+                canvas.clipPath(clipPath);
+                fillPaint.setShader(new LinearGradient(
+                        0f, fillRect.top, 0f, fillRect.top + innerH * 0.48f,
+                        0x2AFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+                canvas.drawRect(fillRect.left, fillRect.top, fillRect.right, fillRect.top + innerH * 0.48f, fillPaint);
+                float coreR = Math.max(1f, innerH * 0.95f);
+                fillPaint.setShader(new RadialGradient(
+                        fillRight - innerRad * 0.65f, cy, coreR,
+                        new int[]{0x84FFFFFF, 0x00FFFFFF},
+                        new float[]{0f, 1f},
+                        Shader.TileMode.CLAMP));
+                canvas.drawCircle(fillRight - innerRad * 0.65f, cy, coreR, fillPaint);
+                fillPaint.setShader(null);
+                canvas.restore();
+            }
+        };
+        LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(context, 18));
+        barLp.topMargin = dp(context, 4);
+        card.addView(barView, barLp);
+
+        final IntStepCallback updateBrightness = nextPct -> {
+            int clamped = Math.max(10, Math.min(100, nextPct));
+            brightPct[0] = clamped;
+            pctView.setText(clamped + "%");
+            hintView.setText(clamped <= 55 ? "  ·  ◀ ▶ Adjust · OK Full" : "  ·  ◀ ▶ Adjust · OK Dim");
+            sunIcon.invalidate();
+            applyScreenBrightness(context, store, clamped, true);
+
+            if (barAnimRef[0] != null) barAnimRef[0].cancel();
+            android.animation.ValueAnimator va = android.animation.ValueAnimator.ofFloat(animPct[0], (float) clamped);
+            va.setDuration(120);
+            va.setInterpolator(new DecelerateInterpolator(1.35f));
+            va.addUpdateListener(anim -> {
+                animPct[0] = (Float) anim.getAnimatedValue();
+                barView.invalidate();
+            });
+            barAnimRef[0] = va;
+            va.start();
+        };
+
+        if (!previewMode) {
+            card.setTag((InlineHorizontalHandler) delta -> {
+                int step = delta > 0 ? 5 : -5;
+                int target = Math.max(10, Math.min(100, brightPct[0] + step));
+                if (target != brightPct[0]) {
+                    updateBrightness.onValue(target);
+                    if (sfx != null) {
+                        int sw = context.getResources().getDisplayMetrics().widthPixels;
+                        sfx.playFocus(card, sw, delta);
+                    }
+                } else if (sfx != null) {
+                    sfx.playDetent(0.72f, 50);
+                }
+                return true;
+            });
+
+            card.setOnClickListener(v -> {
+                int nightPreset = store != null ? Math.max(15, Math.min(65, store.number("qs_brightness_night", 45))) : 45;
+                int target = brightPct[0] > 55 ? nightPreset : 100;
+                updateBrightness.onValue(target);
+                if (sfx != null) {
+                    int sw = context.getResources().getDisplayMetrics().widthPixels;
+                    sfx.playSelect(v, sw);
+                }
+            });
+
+            card.setOnFocusChangeListener((v, hasFocus) -> {
+                bg.setFocused(hasFocus);
+                sunIcon.invalidate();
+                label.setTextColor(hasFocus ? 0xFFFFFFFF : 0xF2F8FAFC);
+                hintView.animate().cancel();
+                hintView.animate().alpha(hasFocus ? 0.9f : 0f).setDuration(150).start();
+                if (hasFocus && springLens != null && borderless) {
+                    springLens.moveTo(card, cornerRad, midCol, false);
+                }
+                if (hasFocus && sfx != null) {
+                    if (android.os.SystemClock.uptimeMillis() - sLastNavMs < 350L) {
+                        int sw = context.getResources().getDisplayMetrics().widthPixels;
+                        sfx.playFocus(v, sw, sLastNavDir);
+                    }
+                }
+            });
+        }
+
+        return card;
+    }
+
+    private static int blendRgb(int c1, int c2, float t) {
+        int r = Math.round(Color.red(c1) * (1f - t) + Color.red(c2) * t);
+        int g = Math.round(Color.green(c1) * (1f - t) + Color.green(c2) * t);
+        int b = Math.round(Color.blue(c1) * (1f - t) + Color.blue(c2) * t);
+        return Color.rgb(Math.max(0, Math.min(255, r)), Math.max(0, Math.min(255, g)), Math.max(0, Math.min(255, b)));
     }
 
     private static View buildTileView(
@@ -1777,15 +2660,20 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             String qsStyle,
             int qsFrost,
             boolean horizontal,
+            boolean heroTile,
+            boolean borderless,
+            boolean themeIcons,
+            int accentColor,
+            QsSpringLens springLens,
             boolean previewMode) {
 
         LinearLayout tile = new LinearLayout(context) {
             @Override
-            public void playSoundEffect(int soundConstant) {
-                // Suppress Android default system sounds
-            }
+            public void playSoundEffect(int soundConstant) {}
         };
         tile.setSoundEffectsEnabled(false);
+        tile.setClipChildren(false);
+        tile.setClipToPadding(false);
         if (previewMode) {
             tile.setFocusable(false);
             tile.setFocusableInTouchMode(false);
@@ -1796,111 +2684,129 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             tile.setClickable(true);
         }
 
-        TileGlassDrawable bg = new TileGlassDrawable(context, tile, spec.accentColor, qsStyle, qsFrost);
+        final float cornerRad = dp(context, heroTile ? 15f : 13f);
+        final TileGlassDrawable bg = new TileGlassDrawable(context, tile, accentColor, qsStyle, qsFrost, borderless, heroTile, cornerRad);
         tile.setBackground(bg);
 
-        View iconView = new View(context) {
+        final View iconView = new View(context) {
             private final Paint iconPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
             @Override
             protected void onDraw(Canvas canvas) {
                 super.onDraw(canvas);
-                drawTileVectorIcon(canvas, spec.iconType, getWidth(), getHeight(),
-                        tile.isFocused() ? 0xFFFFFFFF : spec.accentColor, iconPaint);
+                int iconCol;
+                if (themeIcons) {
+                    iconCol = tile.isFocused() ? accentColor : 0xE6FFFFFF;
+                } else {
+                    iconCol = tile.isFocused() ? 0xFFFFFFFF : spec.accentColor;
+                }
+                drawTileVectorIcon(canvas, spec.iconType, getWidth(), getHeight(), iconCol, iconPaint);
             }
         };
 
         TextView titleView = new TextView(context);
         titleView.setText(spec.title);
         titleView.setTypeface(medium);
+        titleView.setIncludeFontPadding(false);
         titleView.setSingleLine(true);
         titleView.setEllipsize(TextUtils.TruncateAt.END);
-        titleView.setTextColor(0xFFF8FAFC);
+        titleView.setTextColor(0xF0F8FAFC);
 
         TextView subView = new TextView(context);
         subView.setText(spec.subtitle);
         subView.setTypeface(regular);
+        subView.setIncludeFontPadding(false);
         subView.setSingleLine(true);
         subView.setEllipsize(TextUtils.TruncateAt.END);
-        subView.setTextColor(0xA6CBD5E1);
+        subView.setTextColor(0x88CBD5E1);
+
+        final View[] chevronRef = new View[1];
+        final View[] iconBadgeRef = new View[1];
 
         if (horizontal) {
             tile.setOrientation(LinearLayout.HORIZONTAL);
             tile.setGravity(Gravity.CENTER_VERTICAL);
-            int padH = dp(context, 14);
-            int padV = dp(context, 10);
-            tile.setPadding(padH, padV, padH, padV);
+            tile.setPadding(dp(context, 10), dp(context, 4), dp(context, 12), dp(context, 4));
 
-            int iconBoxSize = dp(context, 34);
-            int innerIconSize = dp(context, 20);
-            FrameLayout iconBox = new FrameLayout(context);
-            iconBox.setBackground(new Drawable() {
-                private final Paint boxP = new Paint(Paint.ANTI_ALIAS_FLAG);
+            int badgeSz = dp(context, 28);
+            int innerIconSz = dp(context, 16);
+            FrameLayout iconBadge = new FrameLayout(context);
+            iconBadge.setBackground(new Drawable() {
+                private final Paint bp = new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF br = new RectF();
                 @Override
                 public void draw(Canvas c) {
-                    boxP.setColor(tile.isFocused() ? 0x33FFFFFF : 0x16FFFFFF);
-                    float r = dp(context, 10);
-                    c.drawRoundRect(new RectF(0, 0, getBounds().width(), getBounds().height()), r, r, boxP);
-                    boxP.setColor(tile.isFocused() ? (spec.accentColor & 0x66FFFFFF) : 0x22FFFFFF);
-                    boxP.setStyle(Paint.Style.STROKE);
-                    boxP.setStrokeWidth(dp(context, 1));
-                    c.drawRoundRect(new RectF(0, 0, getBounds().width(), getBounds().height()), r, r, boxP);
-                    boxP.setStyle(Paint.Style.FILL);
+                    br.set(getBounds());
+                    float rad = dp(context, 8f);
+                    bp.setStyle(Paint.Style.FILL);
+                    if (tile.isFocused()) {
+                        bp.setColor((accentColor & 0x00FFFFFF) | 0x2C000000);
+                    } else {
+                        bp.setColor(borderless ? 0x14FFFFFF : 0x18FFFFFF);
+                    }
+                    c.drawRoundRect(br, rad, rad, bp);
+                    if (!borderless) {
+                        bp.setStyle(Paint.Style.STROKE);
+                        bp.setStrokeWidth(Math.max(1f, dp(context, 0.8f)));
+                        bp.setColor(tile.isFocused() ? ((accentColor & 0x00FFFFFF) | 0x66000000) : 0x22FFFFFF);
+                        br.inset(0.5f, 0.5f);
+                        c.drawRoundRect(br, Math.max(0f, rad - 0.5f), Math.max(0f, rad - 0.5f), bp);
+                    }
                 }
                 @Override public void setAlpha(int a) {}
                 @Override public void setColorFilter(ColorFilter cf) {}
                 @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
             });
-            FrameLayout.LayoutParams ivLp = new FrameLayout.LayoutParams(
-                    innerIconSize, innerIconSize, Gravity.CENTER);
-            iconBox.addView(iconView, ivLp);
-            tile.addView(iconBox, new LinearLayout.LayoutParams(iconBoxSize, iconBoxSize));
+            iconBadge.addView(iconView, new FrameLayout.LayoutParams(innerIconSz, innerIconSz, Gravity.CENTER));
+            iconBadgeRef[0] = iconBadge;
+            tile.addView(iconBadge, new LinearLayout.LayoutParams(badgeSz, badgeSz));
 
             LinearLayout textCol = new LinearLayout(context);
             textCol.setOrientation(LinearLayout.VERTICAL);
             textCol.setGravity(Gravity.CENTER_VERTICAL);
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 14f));
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 13.5f));
             textCol.addView(titleView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            subView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 11.5f));
+            subView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 10.5f));
+            subView.setPadding(0, 0, 0, dp(context, 1));
             LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             subLp.topMargin = dp(context, 2);
             textCol.addView(subView, subLp);
 
             LinearLayout.LayoutParams textLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            textLp.leftMargin = dp(context, 12);
-            textLp.rightMargin = dp(context, 8);
+            textLp.leftMargin = dp(context, 11);
+            textLp.rightMargin = dp(context, 6);
             tile.addView(textCol, textLp);
 
             TextView chevron = new TextView(context);
             chevron.setText("›");
             chevron.setTypeface(medium);
-            chevron.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 16));
-            chevron.setTextColor(0x55E2E8F0);
+            chevron.setIncludeFontPadding(false);
+            chevron.setPadding(dp(context, 2), 0, dp(context, 4), 0);
+            chevron.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 17f));
+            chevron.setTextColor(0x4AE2E8F0);
+            chevronRef[0] = chevron;
             tile.addView(chevron, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         } else {
             tile.setOrientation(LinearLayout.VERTICAL);
             tile.setGravity(Gravity.CENTER_VERTICAL);
-            int padH = dp(context, 14);
-            int padV = dp(context, 11);
-            tile.setPadding(padH, padV, padH, padV);
+            tile.setPadding(dp(context, 12), dp(context, 8), dp(context, 11), dp(context, 8));
 
             LinearLayout topRow = new LinearLayout(context);
             topRow.setOrientation(LinearLayout.HORIZONTAL);
             topRow.setGravity(Gravity.CENTER_VERTICAL);
 
-            int iconSize = dp(context, 22);
+            int iconSize = dp(context, 18);
             topRow.addView(iconView, new LinearLayout.LayoutParams(iconSize, iconSize));
 
-            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 14.5f));
-            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
-                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            titleLp.leftMargin = dp(context, 10);
+            titleView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 13f));
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            titleLp.leftMargin = dp(context, 8);
             topRow.addView(titleView, titleLp);
 
             tile.addView(topRow, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-            subView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 12f));
+            subView.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(context, 10.5f));
             LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             subLp.topMargin = dp(context, 5);
@@ -1911,17 +2817,25 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             tile.setOnFocusChangeListener((v, hasFocus) -> {
                 bg.setFocused(hasFocus);
                 iconView.invalidate();
-                titleView.setTextColor(hasFocus ? 0xFFFFFFFF : 0xFFF8FAFC);
-                subView.setTextColor(hasFocus ? 0xE6E2E8F0 : 0xA6CBD5E1);
-                v.setTranslationZ(hasFocus ? dp(context, 6) : 0f);
-                float targetScale = hasFocus ? (horizontal ? 1.018f : 1.025f) : 1.0f;
-                v.animate().cancel();
-                v.animate()
-                        .scaleX(targetScale)
-                        .scaleY(targetScale)
-                        .setDuration(160)
-                        .setInterpolator(new OvershootInterpolator(1.04f))
-                        .start();
+                if (iconBadgeRef[0] != null) iconBadgeRef[0].invalidate();
+                titleView.setTextColor(hasFocus ? 0xFFFFFFFF : 0xF0F8FAFC);
+                subView.setTextColor(hasFocus ? 0xDCE2E8F0 : 0x88CBD5E1);
+                if (chevronRef[0] instanceof TextView) {
+                    TextView ch = (TextView) chevronRef[0];
+                    ch.setTextColor(hasFocus ? 0xF2FFFFFF : 0x4AE2E8F0);
+                    ch.animate().cancel();
+                    ch.animate().translationX(hasFocus ? dp(context, 3f) : 0f).setDuration(150).start();
+                }
+                if (hasFocus && springLens != null && borderless) {
+                    springLens.moveTo(tile, cornerRad, accentColor, false);
+                }
+                if (!borderless) {
+                    v.setTranslationZ(hasFocus ? dp(context, 5) : 0f);
+                    float targetScale = hasFocus ? (horizontal ? 1.014f : 1.022f) : 1.0f;
+                    v.animate().cancel();
+                    v.animate().scaleX(targetScale).scaleY(targetScale)
+                            .setDuration(150).setInterpolator(new DecelerateInterpolator(1.5f)).start();
+                }
                 if (hasFocus && sfx != null) {
                     if (android.os.SystemClock.uptimeMillis() - sLastNavMs < 350L) {
                         int sw = context.getResources().getDisplayMetrics().widthPixels;
@@ -2030,12 +2944,20 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
 
     private static Drawable buildLiquidGlassPanelDrawable(
             Context context, View anchor, float radiusDp, String qsStyle, int qsFrost) {
+        return buildLiquidGlassPanelDrawable(context, anchor, radiusDp, qsStyle, qsFrost, 0xFF111824, 0xFF7DD3FC, true, false);
+    }
+
+    private static Drawable buildLiquidGlassPanelDrawable(
+            Context context, View anchor, float radiusDp, String qsStyle, int qsFrost,
+            int themeBaseRgb, int themeAccent, boolean isFloating, boolean isLeft) {
         final float radius = dp(context, radiusDp);
-        final float stroke = Math.max(1.5f, dp(context, 1.45f));
+        final float stroke = Math.max(1.25f, dp(context, 1.15f));
         final int screenW = context.getResources().getDisplayMetrics().widthPixels;
         final int screenH = context.getResources().getDisplayMetrics().heightPixels;
         final String style = qsStyle != null ? qsStyle : "frosted";
-        final float frostScale = qsFrost <= 0 ? 0f : Math.max(0.25f, Math.min(2.2f, qsFrost / 35f));
+        final float frostScale = qsFrost <= 0 ? 0.35f : Math.max(0.35f, Math.min(2.0f, qsFrost / 42f));
+        final int baseRgb = themeBaseRgb & 0x00FFFFFF;
+        final int darkFloorRgb = blendRgb(themeBaseRgb, 0xFF07090F, 0.45f) & 0x00FFFFFF;
         return new Drawable() {
             private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
             private final RectF rect = new RectF();
@@ -2056,9 +2978,17 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
 
                 int adaptiveCol = "adaptive".equals(style)
                         ? LiquidGlassRenderer.getExtractedOverlayColor()
-                        : 0xFF0E1725;
+                        : themeBaseRgb;
 
-                // 1A. Frosted mode: draw the blurred screen/wallpaper backdrop inside the rounded panel
+                // 0. Cohesive deep base so noisy video/wallpaper edges never cause muddy streaks behind text
+                if (!"liquid_glass".equals(style)) {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setShader(null);
+                    p.setColor(("solid_dark".equals(style) ? 0xF5000000 : 0xB8000000) | darkFloorRgb);
+                    canvas.drawRoundRect(rect, radius, radius, p);
+                }
+
+                // 1A. Frosted mode: blend blurred screen/wallpaper softly over the smoked base (no harsh streaks)
                 if ("frosted".equals(style)) {
                     android.graphics.Bitmap blurred = LiquidGlassRenderer.getFrostedOverlayBackdrop();
                     if (blurred != null && !blurred.isRecycled() && screenW > 0 && screenH > 0) {
@@ -2070,27 +3000,29 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                         shaderMatrix.postTranslate(-loc[0], -loc[1]);
                         bs.setLocalMatrix(shaderMatrix);
                         p.setStyle(Paint.Style.FILL);
+                        p.setAlpha(118);
                         p.setShader(bs);
                         canvas.drawRoundRect(rect, radius, radius, p);
                         p.setShader(null);
+                        p.setAlpha(255);
                     }
                 }
 
-                // 1B. Outer bevel-ring optical refraction (for liquid_glass, adaptive, and frosted edge polish)
-                if (!"solid_dark".equals(style)) {
+                // 1B. Subtle outer bevel-ring optical refraction
+                if (!"solid_dark".equals(style) && isFloating) {
                     android.graphics.Bitmap backdrop = LiquidGlassRenderer.getOverlayBackdrop();
                     if (backdrop != null && anchor != null && screenW > 0 && screenH > 0) {
                         int iw = Math.round(rect.width()), ih = Math.round(rect.height());
                         if (refractedPatch == null || lastBackdrop != backdrop
                                 || Math.abs(loc[0] - lastX) > 2 || Math.abs(loc[1] - lastY) > 2
                                 || iw != lastW || ih != lastH) {
-                            float bevelW = dp(context, "frosted".equals(style) ? 12f : 18f);
-                            float refrH = dp(context, "frosted".equals(style) ? 26f : 42f);
-                            float tintStr = frostScale <= 0f ? 0f : ("adaptive".equals(style) ? 0.42f : 0.24f);
+                            float bevelW = dp(context, "frosted".equals(style) ? 10f : 16f);
+                            float refrH = dp(context, "frosted".equals(style) ? 20f : 36f);
+                            float tintStr = "adaptive".equals(style) ? 0.42f : 0.28f;
                             refractedPatch = LiquidGlassRenderer.renderRefractedBevelRing(
                                     backdrop, screenW, screenH, loc[0], loc[1],
                                     rect.width(), rect.height(), radius, bevelW, refrH,
-                                    0.16f, 1.65f, 0.52f, adaptiveCol, tintStr, refractedPatch);
+                                    0.14f, 1.55f, 0.36f, adaptiveCol, tintStr, refractedPatch);
                             lastBackdrop = backdrop;
                             lastX = loc[0];
                             lastY = loc[1];
@@ -2098,94 +3030,97 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                             lastH = ih;
                         }
                         if (refractedPatch != null) {
+                            p.setAlpha("frosted".equals(style) ? 140 : 220);
                             LiquidGlassRenderer.drawPatch(canvas, refractedPatch, rect, p);
+                            p.setAlpha(255);
                         }
                     }
                 }
 
-                // 2. Interior surface tint based on selected style & frost depth
+                // 2. Satin interior surface tint matched to Luma's wallpaper palette
                 p.setStyle(Paint.Style.FILL);
                 if ("solid_dark".equals(style)) {
                     p.setShader(new LinearGradient(
                             0f, rect.top, 0f, rect.bottom,
-                            0xF2101726, 0xF7080C15,
+                            (0xF6 << 24) | baseRgb, (0xFA << 24) | darkFloorRgb,
                             Shader.TileMode.CLAMP));
-                    canvas.drawRoundRect(rect, radius, radius, p);
-                    p.setShader(null);
+                } else if ("adaptive".equals(style)) {
+                    int aTop = Math.min(230, Math.max(120, Math.round(148 * frostScale)));
+                    int aBot = Math.min(242, Math.max(150, Math.round(186 * frostScale)));
+                    int cTop = (adaptiveCol & 0x00FFFFFF) | (aTop << 24);
+                    int rB = Math.max(0, (int) (Color.red(adaptiveCol) * 0.45f));
+                    int gB = Math.max(0, (int) (Color.green(adaptiveCol) * 0.45f));
+                    int bB = Math.max(0, (int) (Color.blue(adaptiveCol) * 0.52f));
+                    int cBot = Color.argb(aBot, rB, gB, bB);
+                    p.setShader(new LinearGradient(
+                            rect.left, rect.top, rect.right, rect.bottom,
+                            cTop, cBot, Shader.TileMode.CLAMP));
+                } else if ("frosted".equals(style)) {
+                    int aTop = Math.min(226, Math.max(122, Math.round(148 * frostScale)));
+                    int aBot = Math.min(240, Math.max(152, Math.round(184 * frostScale)));
+                    p.setShader(new LinearGradient(
+                            0f, rect.top, 0f, rect.bottom,
+                            (aTop << 24) | baseRgb,
+                            (aBot << 24) | darkFloorRgb,
+                            Shader.TileMode.CLAMP));
                 } else {
-                    if ("adaptive".equals(style)) {
-                        int aTop = Math.min(235, Math.max(40, Math.round(128 * frostScale)));
-                        int aBot = Math.min(245, Math.max(55, Math.round(168 * frostScale)));
-                        int cTop = (adaptiveCol & 0x00FFFFFF) | (aTop << 24);
-                        int rB = Math.max(0, (int) (Color.red(adaptiveCol) * 0.58f));
-                        int gB = Math.max(0, (int) (Color.green(adaptiveCol) * 0.58f));
-                        int bB = Math.max(0, (int) (Color.blue(adaptiveCol) * 0.65f));
-                        int cBot = Color.argb(aBot, rB, gB, bB);
-                        p.setShader(new LinearGradient(
-                                rect.left, rect.top, rect.right, rect.bottom,
-                                cTop, cBot,
-                                Shader.TileMode.CLAMP));
-                    } else if ("frosted".equals(style)) {
-                        int aTop = Math.min(220, Math.max(36, Math.round(92 * frostScale)));
-                        int aBot = Math.min(235, Math.max(48, Math.round(132 * frostScale)));
-                        p.setShader(new LinearGradient(
-                                0f, rect.top, 0f, rect.bottom,
-                                (aTop << 24) | 0x121B2C,
-                                (aBot << 24) | 0x0A101C,
-                                Shader.TileMode.CLAMP));
-                    } else {
-                        // Default "liquid_glass"
-                        int aTop = Math.min(185, Math.max(18, Math.round(48 * Math.max(0.28f, frostScale))));
-                        int aBot = Math.min(205, Math.max(26, Math.round(70 * Math.max(0.28f, frostScale))));
-                        p.setShader(new LinearGradient(
-                                0f, rect.top, 0f, rect.bottom,
-                                (aTop << 24) | 0x0E1725,
-                                (aBot << 24) | 0x0A101C,
-                                Shader.TileMode.CLAMP));
-                    }
-                    canvas.drawRoundRect(rect, radius, radius, p);
-                    p.setShader(null);
+                    // Liquid glass
+                    int aTop = Math.min(205, Math.max(76, Math.round(98 * frostScale)));
+                    int aBot = Math.min(224, Math.max(102, Math.round(132 * frostScale)));
+                    p.setShader(new LinearGradient(
+                            0f, rect.top, 0f, rect.bottom,
+                            (aTop << 24) | baseRgb,
+                            (aBot << 24) | darkFloorRgb,
+                            Shader.TileMode.CLAMP));
                 }
+                canvas.drawRoundRect(rect, radius, radius, p);
+                p.setShader(null);
 
-                // 3. Subtle diagonal Fresnel & internal caustic bounce
-                int causticColor = "adaptive".equals(style)
-                        ? ((adaptiveCol & 0x00FFFFFF) | 0x38000000)
-                        : 0x24BAE6FD;
+                // 3. Soft diagonal ambient sheen & subtle accent bounce
+                int causticColor = (themeAccent & 0x00FFFFFF) | 0x1A000000;
                 p.setShader(new LinearGradient(
                         rect.left, rect.top, rect.right, rect.bottom,
-                        new int[]{0x22FFFFFF, 0x00FFFFFF, 0x00FFFFFF, causticColor},
-                        new float[]{0f, 0.26f, 0.74f, 1f},
+                        new int[]{0x16FFFFFF, 0x00FFFFFF, 0x00FFFFFF, causticColor},
+                        new float[]{0f, 0.28f, 0.76f, 1f},
                         Shader.TileMode.CLAMP));
                 canvas.drawRoundRect(rect, radius, radius, p);
                 p.setShader(null);
 
-                // 4. Capped top crown catchlight
-                float domeH = Math.min(dp(context, 52), rect.height() * 0.28f);
+                // 4. Delicate top crown catchlight
+                float domeH = Math.min(dp(context, 46), rect.height() * 0.22f);
                 canvas.save();
                 canvas.clipRect(rect.left, rect.top, rect.right, rect.top + domeH);
                 p.setShader(new LinearGradient(
                         0f, rect.top, 0f, rect.top + domeH,
-                        0x20FFFFFF, 0x00FFFFFF,
-                        Shader.TileMode.CLAMP));
+                        0x18FFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
                 canvas.drawRoundRect(rect, radius, radius, p);
                 canvas.restore();
                 p.setShader(null);
 
-                // 5. Beveled 5-stop diagonal specular crystal rim
+                // 5. Refined specular rim (full rounded rim when floating; ONLY inner vertical edge when docked)
                 p.setStyle(Paint.Style.STROKE);
                 p.setStrokeWidth(stroke);
-                int rimTint = "adaptive".equals(style)
-                        ? ((adaptiveCol & 0x00FFFFFF) | 0x78000000)
-                        : 0x52BAE6FD;
-                p.setShader(new LinearGradient(
-                        rect.left, rect.top, rect.right, rect.bottom,
-                        new int[]{0xB8FFFFFF, 0x22FFFFFF, 0x10000000, rimTint, 0x80FFFFFF},
-                        new float[]{0f, 0.26f, 0.52f, 0.78f, 1f},
-                        Shader.TileMode.CLAMP));
-                RectF strokeRect = new RectF(rect);
-                float inset = stroke * 0.5f;
-                strokeRect.inset(inset, inset);
-                canvas.drawRoundRect(strokeRect, Math.max(0f, radius - inset), Math.max(0f, radius - inset), p);
+                int rimTint = (themeAccent & 0x00FFFFFF) | 0x48000000;
+                if (isFloating && radius > 0f) {
+                    p.setShader(new LinearGradient(
+                            rect.left, rect.top, rect.right, rect.bottom,
+                            new int[]{0x6CFFFFFF, 0x1EFFFFFF, 0x0D000000, rimTint, 0x4CFFFFFF},
+                            new float[]{0f, 0.26f, 0.52f, 0.78f, 1f},
+                            Shader.TileMode.CLAMP));
+                    RectF strokeRect = new RectF(rect);
+                    float inset = stroke * 0.5f;
+                    strokeRect.inset(inset, inset);
+                    canvas.drawRoundRect(strokeRect, Math.max(0f, radius - inset), Math.max(0f, radius - inset), p);
+                } else {
+                    // Edge-docked: crisp hairline only on the screen-facing inner edge
+                    float edgeX = isLeft ? (rect.right - stroke * 0.5f) : (rect.left + stroke * 0.5f);
+                    p.setShader(new LinearGradient(
+                            edgeX, rect.top, edgeX, rect.bottom,
+                            new int[]{0x18FFFFFF, 0x52FFFFFF, rimTint, 0x22FFFFFF},
+                            new float[]{0f, 0.28f, 0.74f, 1f},
+                            Shader.TileMode.CLAMP));
+                    canvas.drawLine(edgeX, rect.top, edgeX, rect.bottom, p);
+                }
                 p.setShader(null);
             }
 
@@ -2198,30 +3133,24 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     private static final class TileGlassDrawable extends Drawable {
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
-        private final int[] loc = new int[2];
         private final Context context;
-        private final View anchor;
         private final float radius;
         private final float strokeWidth;
         private final int accentColor;
         private final String style;
-        private final float frostScale;
-        private final int screenW, screenH;
+        private final boolean borderless;
+        private final boolean elevatedSurface;
         private boolean focused;
-        private android.graphics.Bitmap refractedPatch;
-        private android.graphics.Bitmap lastBackdrop;
-        private int lastX = Integer.MIN_VALUE, lastY = Integer.MIN_VALUE, lastW, lastH;
 
-        TileGlassDrawable(Context context, View anchor, int accentColor, String qsStyle, int qsFrost) {
+        TileGlassDrawable(Context context, View anchor, int accentColor, String qsStyle, int qsFrost,
+                          boolean borderless, boolean elevatedSurface, float radiusPx) {
             this.context = context;
-            this.anchor = anchor;
-            this.radius = dp(context, 18);
-            this.strokeWidth = Math.max(1.5f, dp(context, 1.5f));
+            this.radius = radiusPx;
+            this.strokeWidth = Math.max(1.25f, dp(context, 1.25f));
             this.accentColor = accentColor;
             this.style = qsStyle != null ? qsStyle : "frosted";
-            this.frostScale = qsFrost <= 0 ? 0f : Math.max(0.25f, Math.min(2.2f, qsFrost / 35f));
-            this.screenW = context.getResources().getDisplayMetrics().widthPixels;
-            this.screenH = context.getResources().getDisplayMetrics().heightPixels;
+            this.borderless = borderless;
+            this.elevatedSurface = elevatedSurface;
         }
 
         void setFocused(boolean focused) {
@@ -2236,129 +3165,61 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             rect.set(getBounds());
             if (rect.width() <= 0 || rect.height() <= 0) return;
 
-            int adaptiveCol = "adaptive".equals(style)
-                    ? LiquidGlassRenderer.getExtractedOverlayColor()
-                    : 0xFF0E1725;
-
-            // 1. Outer bevel-ring refraction on each tile (for liquid_glass and adaptive modes)
-            if (!"solid_dark".equals(style) && !"frosted".equals(style)) {
-                android.graphics.Bitmap backdrop = LiquidGlassRenderer.getOverlayBackdrop();
-                if (backdrop != null && anchor != null && screenW > 0 && screenH > 0) {
-                    anchor.getLocationOnScreen(loc);
-                    int iw = Math.round(rect.width()), ih = Math.round(rect.height());
-                    if (refractedPatch == null || lastBackdrop != backdrop
-                            || Math.abs(loc[0] - lastX) > 2 || Math.abs(loc[1] - lastY) > 2
-                            || iw != lastW || ih != lastH) {
-                        float bevelW = dp(context, 10f);
-                        float refrH = dp(context, 24f);
-                        float tintStr = frostScale <= 0f ? 0f : ("adaptive".equals(style) ? 0.36f : 0.20f);
-                        refractedPatch = LiquidGlassRenderer.renderRefractedBevelRing(
-                                backdrop, screenW, screenH, loc[0], loc[1],
-                                rect.width(), rect.height(), radius, bevelW, refrH,
-                                0.16f, 1.65f, 0.55f, adaptiveCol, tintStr, refractedPatch);
-                        lastBackdrop = backdrop;
-                        lastX = loc[0];
-                        lastY = loc[1];
-                        lastW = iw;
-                        lastH = ih;
-                    }
-                    if (refractedPatch != null) {
-                        LiquidGlassRenderer.drawPatch(canvas, refractedPatch, rect, p);
-                    }
+            // In borderless mode, the sliding QsSpringLens renders the active highlight behind this view.
+            // Hero cards & the volume card keep a soft airy resting surface; list rows stay pure borderless.
+            if (borderless) {
+                if (elevatedSurface && !focused) {
+                    p.setStyle(Paint.Style.FILL);
+                    p.setShader(new LinearGradient(
+                            0f, rect.top, 0f, rect.bottom,
+                            0x14FFFFFF, 0x0BFFFFFF, Shader.TileMode.CLAMP));
+                    canvas.drawRoundRect(rect, radius, radius, p);
+                    p.setShader(null);
+                    p.setStyle(Paint.Style.STROKE);
+                    p.setStrokeWidth(Math.max(1f, dp(context, 0.75f)));
+                    p.setColor(0x16FFFFFF);
+                    RectF sr = new RectF(rect);
+                    sr.inset(0.5f, 0.5f);
+                    canvas.drawRoundRect(sr, Math.max(0f, radius - 0.5f), Math.max(0f, radius - 0.5f), p);
                 }
+                return;
             }
 
-            // 2. Tile interior fill based on style & focus
+            // Classic Outlined Pills mode (user-selectable alternative)
             p.setStyle(Paint.Style.FILL);
             if (focused) {
-                int topTint = (accentColor & 0x00FFFFFF) | 0x44000000;
-                int botTint = (accentColor & 0x00FFFFFF) | 0x22000000;
-                int midTint = "solid_dark".equals(style)
-                        ? 0xB8182234
-                        : ("adaptive".equals(style)
-                                ? ((adaptiveCol & 0x00FFFFFF) | 0x52000000)
-                                : 0x36141E30);
+                int topTint = (accentColor & 0x00FFFFFF) | 0x38000000;
+                int botTint = (accentColor & 0x00FFFFFF) | 0x1A000000;
                 p.setShader(new LinearGradient(
                         rect.left, rect.top, rect.right, rect.bottom,
-                        new int[]{topTint, midTint, botTint},
-                        new float[]{0f, 0.55f, 1f},
-                        Shader.TileMode.CLAMP));
+                        new int[]{topTint, 0x26FFFFFF, botTint},
+                        new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
             } else if ("solid_dark".equals(style)) {
                 p.setShader(new LinearGradient(
                         0f, rect.top, 0f, rect.bottom,
-                        0xCC1B2436, 0xD8121928,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRoundRect(rect, radius, radius, p);
-                p.setShader(null);
-            } else if (frostScale > 0f) {
-                if ("adaptive".equals(style)) {
-                    int aTop = Math.min(180, Math.max(28, Math.round(68 * frostScale)));
-                    int aBot = Math.min(200, Math.max(36, Math.round(92 * frostScale)));
-                    int cTop = (adaptiveCol & 0x00FFFFFF) | (aTop << 24);
-                    int cBot = (adaptiveCol & 0x00FFFFFF) | (aBot << 24);
-                    p.setShader(new LinearGradient(
-                            0f, rect.top, 0f, rect.bottom,
-                            cTop, cBot,
-                            Shader.TileMode.CLAMP));
-                } else if ("frosted".equals(style)) {
-                    int aTop = Math.min(140, Math.max(22, Math.round(48 * frostScale)));
-                    int aBot = Math.min(165, Math.max(30, Math.round(64 * frostScale)));
-                    p.setShader(new LinearGradient(
-                            0f, rect.top, 0f, rect.bottom,
-                            (aTop << 24) | 0xFFFFFF,
-                            (aBot << 24) | 0x101827,
-                            Shader.TileMode.CLAMP));
-                } else {
-                    // Default "liquid_glass"
-                    int aTop = Math.min(95, Math.max(14, Math.round(28 * frostScale)));
-                    int aBot = Math.min(120, Math.max(18, Math.round(36 * frostScale)));
-                    p.setShader(new LinearGradient(
-                            0f, rect.top, 0f, rect.bottom,
-                            (aTop << 24) | 0xFFFFFF,
-                            (aBot << 24) | 0x0B111E,
-                            Shader.TileMode.CLAMP));
-                }
-                canvas.drawRoundRect(rect, radius, radius, p);
-                p.setShader(null);
+                        0x99202938, 0xAA141B28, Shader.TileMode.CLAMP));
+            } else {
+                p.setShader(new LinearGradient(
+                        0f, rect.top, 0f, rect.bottom,
+                        0x1CFFFFFF, 0x0EFFFFFF, Shader.TileMode.CLAMP));
             }
-            if (focused) {
-                canvas.drawRoundRect(rect, radius, radius, p);
-                p.setShader(null);
-            }
+            canvas.drawRoundRect(rect, radius, radius, p);
+            p.setShader(null);
 
-            // 3. Top crown catchlight & caustic rim
-            if (focused) {
-                p.setShader(new RadialGradient(
-                        rect.left + rect.width() * 0.25f,
-                        rect.top,
-                        rect.width() * 0.85f,
-                        new int[]{(accentColor & 0x00FFFFFF) | 0x42000000, 0x00000000},
-                        null,
-                        Shader.TileMode.CLAMP));
-                canvas.drawRoundRect(rect, radius, radius, p);
-                p.setShader(null);
-            }
-
-            // 4. Beveled 5-stop specular border
             p.setStyle(Paint.Style.STROKE);
-            float sw = focused ? strokeWidth * 1.4f : strokeWidth * 0.9f;
+            float sw = focused ? strokeWidth * 1.25f : Math.max(1f, dp(context, 0.9f));
             p.setStrokeWidth(sw);
             if (focused) {
-                int chrom = (accentColor & 0x00FFFFFF) | 0xB8000000;
+                int chrom = (accentColor & 0x00FFFFFF) | 0x9C000000;
                 p.setShader(new LinearGradient(
                         rect.left, rect.top, rect.right, rect.bottom,
-                        new int[]{0xFFFFFFFF, 0x44FFFFFF, chrom, 0xD0FFFFFF},
-                        new float[]{0f, 0.35f, 0.72f, 1f},
-                        Shader.TileMode.CLAMP));
+                        new int[]{0xE8FFFFFF, chrom, 0xA8FFFFFF},
+                        new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP));
             } else {
-                int rimTint = "adaptive".equals(style)
-                        ? ((adaptiveCol & 0x00FFFFFF) | 0x58000000)
-                        : 0x34BAE6FD;
                 p.setShader(new LinearGradient(
                         rect.left, rect.top, rect.right, rect.bottom,
-                        new int[]{0x78FFFFFF, 0x18FFFFFF, 0x10000000, rimTint, 0x48FFFFFF},
-                        new float[]{0f, 0.28f, 0.52f, 0.78f, 1f},
-                        Shader.TileMode.CLAMP));
+                        new int[]{0x38FFFFFF, 0x14FFFFFF, 0x26FFFFFF},
+                        new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP));
             }
             RectF strokeRect = new RectF(rect);
             float inset = sw * 0.5f;
@@ -2386,6 +3247,32 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             this.accentColor = accentColor;
             this.action = action;
         }
+    }
+
+    private static boolean isNetworkConnected(Context context) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                return info != null && info.isConnected();
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private static String getNetworkChipLabel(Context context) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) context.getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                NetworkInfo info = cm.getActiveNetworkInfo();
+                if (info != null && info.isConnected()) {
+                    if (info.getType() == ConnectivityManager.TYPE_ETHERNET) return "Ethernet";
+                    if (info.getType() == ConnectivityManager.TYPE_WIFI) return "Wi-Fi";
+                    return "Online";
+                }
+            }
+        } catch (Exception ignored) {}
+        return "Offline";
     }
 
     private static String getWifiStatusSummary(Context context) {
