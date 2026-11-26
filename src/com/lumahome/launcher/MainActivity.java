@@ -153,6 +153,9 @@ public final class MainActivity extends Activity {
     private UiSoundEngine sfx;
     private List<String> soundProfileRowIds;
     private List<String> motionStyleRowIds;
+    private List<String> treatmentStyleRowIds;
+    private android.graphics.Bitmap cachedFeatheredBlur;
+    private String cachedFeatheredBlurKey="";
     private String previewMotionStyleOverride;
     private boolean previewMotionScopeAllApps;
     private Runnable motionPreviewTick;
@@ -177,6 +180,12 @@ public final class MainActivity extends Activity {
     private android.graphics.BitmapShader frostedShader;
     private android.graphics.Bitmap liquidBackdrop;
     private android.graphics.BitmapShader liquidShader;
+    private android.graphics.Bitmap rawDockBackdrop;
+    private android.graphics.Bitmap treatedLiquidBackdrop;
+    private android.graphics.Bitmap treatedFrostedBackdrop;
+    private android.graphics.BitmapShader treatedFrostedShader;
+    private String treatedBackdropKey="";
+    private long treatedBackdropGen=0L;
     private String frostedBackdropKey="";
     private String overrideTreatmentStyle;
     private int overrideTreatmentIntensity=-1;
@@ -328,6 +337,12 @@ public final class MainActivity extends Activity {
     @Override protected void onDestroy() {
         if(ambientAnimator!=null)ambientAnimator.cancel();
         if(blurredWallpaperBackdrop!=null) { blurredWallpaperBackdrop.recycle(); blurredWallpaperBackdrop=null; }
+        if(rawDockBackdrop!=null) { rawDockBackdrop.recycle(); rawDockBackdrop=null; }
+        if(treatedLiquidBackdrop!=null) { treatedLiquidBackdrop.recycle(); treatedLiquidBackdrop=null; }
+        if(treatedFrostedBackdrop!=null) { treatedFrostedBackdrop.recycle(); treatedFrostedBackdrop=null; }
+        if(cachedFeatheredBlur!=null) { cachedFeatheredBlur.recycle(); cachedFeatheredBlur=null; }
+        cachedFeatheredBlurKey="";
+        treatedFrostedShader=null;
         wallpaperImageView=null; if(weatherService!=null){weatherService.close();weatherService=null;}
         destroyed=true; stopPhoneDrop(); stopSpringStages(); dismissIdleClock(); closeBlade(); paletteWorker.shutdownNow(); handler.removeCallbacksAndMessages(null);
         unregisterReceiver(packageChanges); if(sfx!=null)sfx.close(); images.close(); recommendations.close(); super.onDestroy();
@@ -972,7 +987,11 @@ public final class MainActivity extends Activity {
             if(liquidBackdrop==null || liquidBackdrop.getWidth()!=lw || liquidBackdrop.getHeight()!=lh) {
                 liquidBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
             }
+            if(rawDockBackdrop==null || rawDockBackdrop.getWidth()!=lw || rawDockBackdrop.getHeight()!=lh) {
+                rawDockBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+            }
             android.graphics.Canvas lcv=new android.graphics.Canvas(liquidBackdrop);
+            android.graphics.Canvas rcv=new android.graphics.Canvas(rawDockBackdrop);
 
             if("app_glow".equals(store.value("background","app_glow"))) {
                 int pColor = ambientColor != 0 ? ambientColor : 0xFF1E3A5F;
@@ -980,6 +999,7 @@ public final class MainActivity extends Activity {
                 float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
                 drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
                 drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
+                drawAmbientGlowToCanvas(rcv, lw, lh, pColor, sColor, fx);
             } else {
                 cv.drawColor(0xFF0B101A);
                 android.graphics.Rect saved=new android.graphics.Rect(bg.getBounds());
@@ -987,6 +1007,7 @@ public final class MainActivity extends Activity {
                 lcv.drawColor(0xFF0B101A);
                 android.graphics.Rect savedL=new android.graphics.Rect(bg.getBounds());
                 try { bg.setBounds(0,0,lw,lh); bg.draw(lcv); } finally { bg.setBounds(savedL); }
+                rcv.drawBitmap(liquidBackdrop,0f,0f,null);
             }
             if(dimAlpha>0) {
                 cv.drawColor(Color.argb(dimAlpha,0,0,0));
@@ -1000,6 +1021,7 @@ public final class MainActivity extends Activity {
                     android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
             frostedBackdropKey=key;
             LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
+            rebuildTreatedDockBackdrops(true);
             refreshGlassSurfaces();
             if(treatmentBlurLayer!=null && !"photo".equals(store.value("background","app_glow"))) {
                 treatmentBlurLayer.setImageBitmap(frostedBackdrop);
@@ -1022,6 +1044,10 @@ public final class MainActivity extends Activity {
             float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
             drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
             drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
+            if(rawDockBackdrop == null || rawDockBackdrop.getWidth() != lw || rawDockBackdrop.getHeight() != lh) {
+                rawDockBackdrop = android.graphics.Bitmap.createBitmap(lw, lh, android.graphics.Bitmap.Config.ARGB_8888);
+            }
+            drawAmbientGlowToCanvas(new android.graphics.Canvas(rawDockBackdrop), lw, lh, pColor, sColor, fx);
             int dim = store.flag("contrast") ? Math.max(55, store.number("dimming", 0)) : store.number("dimming", 0);
             int dimAlpha = Math.round(dim * 2.55f);
             if(dimAlpha > 0) {
@@ -1031,6 +1057,7 @@ public final class MainActivity extends Activity {
             blurBitmapInPlace(frostedBackdrop, 6);
             frostedBackdropKey = "app_glow:live=" + now;
             LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
+            rebuildTreatedDockBackdrops(true);
             refreshGlassSurfaces();
         } catch(Exception|OutOfMemoryError ignored) {}
     }
@@ -1058,7 +1085,6 @@ public final class MainActivity extends Activity {
     }
 
     private void updateBlurredWallpaper(android.graphics.Bitmap photo, String key) {
-        if("none".equals(backgroundTreatment())) return;
         if(photo==null || (key.equals(blurredWallpaperKey) && blurredWallpaperBackdrop!=null)) {
             if(treatmentBlurLayer!=null && blurredWallpaperBackdrop!=null) {
                 treatmentBlurLayer.setImageBitmap(blurredWallpaperBackdrop);
@@ -1091,6 +1117,7 @@ public final class MainActivity extends Activity {
                         treatmentBlurLayer.setImageBitmap(blurredWallpaperBackdrop);
                         syncTreatmentLayers();
                     }
+                    rebuildTreatedDockBackdrops(true);
                 });
             } catch (Throwable ignored) {}
         });
@@ -1116,12 +1143,16 @@ public final class MainActivity extends Activity {
             if(liquidBackdrop==null || liquidBackdrop.getWidth()!=lw || liquidBackdrop.getHeight()!=lh) {
                 liquidBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
             }
+            if(rawDockBackdrop==null || rawDockBackdrop.getWidth()!=lw || rawDockBackdrop.getHeight()!=lh) {
+                rawDockBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+            }
             android.graphics.Canvas lcv=new android.graphics.Canvas(liquidBackdrop);
             lcv.drawColor(0xFF0B101A);
             float lscale=Math.max((float)lw/pw,(float)lh/ph);
             float ldw=pw*lscale, ldh=ph*lscale;
             android.graphics.RectF ldst=new android.graphics.RectF((lw-ldw)/2f,(lh-ldh)/2f,(lw+ldw)/2f,(lh+ldh)/2f);
             lcv.drawBitmap(photo,null,ldst,bp);
+            new android.graphics.Canvas(rawDockBackdrop).drawBitmap(liquidBackdrop,0f,0f,null);
             if(dimAlpha>0) lcv.drawColor(Color.argb(dimAlpha,0,0,0));
             liquidShader=new android.graphics.BitmapShader(liquidBackdrop,
                     android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
@@ -1131,8 +1162,104 @@ public final class MainActivity extends Activity {
                     android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
             frostedBackdropKey=key;
             LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
+            rebuildTreatedDockBackdrops(true);
             refreshGlassSurfaces();
         } catch(Exception|OutOfMemoryError ignored) {}
+    }
+
+    private void rebuildTreatedDockBackdrops(boolean force) {
+        if(destroyed) return;
+        final String tStyle = overrideTreatmentStyle != null ? overrideTreatmentStyle : backgroundTreatment();
+        int tInt = overrideTreatmentIntensity >= 0 ? overrideTreatmentIntensity : treatmentIntensity();
+        if(store.flag("contrast")) tInt = Math.max(55, tInt);
+        final int effInt = tInt;
+        final boolean isPhoto = "photo".equals(store.value("background", "app_glow"));
+        final android.graphics.Bitmap sharpRef = rawDockBackdrop != null ? rawDockBackdrop : liquidBackdrop;
+        final android.graphics.Bitmap blurRef = (isPhoto && blurredWallpaperBackdrop != null) ? blurredWallpaperBackdrop : frostedBackdrop;
+        if(sharpRef == null && blurRef == null) return;
+        final String key = frostedBackdropKey + "|t=" + tStyle + "|i=" + effInt
+                + "|b=" + (blurRef != null ? blurRef.hashCode() : 0);
+        if(!force && key.equals(treatedBackdropKey) && treatedLiquidBackdrop != null && treatedFrostedShader != null) {
+            return;
+        }
+        final long gen = ++treatedBackdropGen;
+        // Take safe lightweight copies or snapshots for background compositing
+        final android.graphics.Bitmap sharpSnap = sharpRef != null ? sharpRef.copy(android.graphics.Bitmap.Config.ARGB_8888, false) : null;
+        final android.graphics.Bitmap blurSnap = blurRef != null ? blurRef.copy(android.graphics.Bitmap.Config.ARGB_8888, false) : null;
+        paletteWorker.execute(() -> {
+            android.graphics.Bitmap outLiquid = null;
+            android.graphics.Bitmap outFrosted = null;
+            try {
+                final int lw = 960, lh = 540;
+                final int bw = 240, bh = 135;
+                outLiquid = android.graphics.Bitmap.createBitmap(lw, lh, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas lcv = new android.graphics.Canvas(outLiquid);
+                android.graphics.Paint bp = new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                lcv.drawColor(0xFF0B101A);
+                boolean needsBlur = ("blur".equals(tStyle) || "studio".equals(tStyle)) && effInt > 0 && blurSnap != null;
+                android.graphics.ColorMatrixColorFilter cf = buildTreatmentColorFilter(tStyle, effInt);
+                bp.setColorFilter(cf);
+                android.graphics.Rect dstL = new android.graphics.Rect(0, 0, lw, lh);
+                if(needsBlur) {
+                    lcv.drawBitmap(blurSnap, null, dstL, bp);
+                    if(sharpSnap != null) {
+                        float sharpAlpha = "studio".equals(tStyle)
+                                ? Math.max(0f, 1f - (effInt * 0.75f / 100f))
+                                : Math.max(0f, 1f - (effInt / 100f));
+                        if(sharpAlpha > 0.01f) {
+                            bp.setAlpha(Math.round(sharpAlpha * 255f));
+                            lcv.drawBitmap(sharpSnap, null, dstL, bp);
+                            bp.setAlpha(255);
+                        }
+                    }
+                } else if(sharpSnap != null) {
+                    lcv.drawBitmap(sharpSnap, null, dstL, bp);
+                } else if(blurSnap != null) {
+                    lcv.drawBitmap(blurSnap, null, dstL, bp);
+                }
+                bp.setColorFilter(null);
+                if(!"none".equals(tStyle) && effInt > 0) {
+                    Drawable trL = buildTreatmentDrawable(tStyle, effInt, lw, lh);
+                    trL.setBounds(0, 0, lw, lh);
+                    trL.draw(lcv);
+                }
+
+                outFrosted = android.graphics.Bitmap.createBitmap(bw, bh, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas fcv = new android.graphics.Canvas(outFrosted);
+                fcv.drawColor(0xFF0B101A);
+                android.graphics.Rect dstF = new android.graphics.Rect(0, 0, bw, bh);
+                fcv.drawBitmap(outLiquid, null, dstF, bp);
+                blurBitmapInPlace(outFrosted, 6);
+
+                final android.graphics.Bitmap finalLiquid = outLiquid;
+                final android.graphics.Bitmap finalFrosted = outFrosted;
+                handler.post(() -> {
+                    if(destroyed || gen != treatedBackdropGen) {
+                        finalLiquid.recycle();
+                        finalFrosted.recycle();
+                        return;
+                    }
+                    android.graphics.Bitmap oldL = treatedLiquidBackdrop;
+                    android.graphics.Bitmap oldF = treatedFrostedBackdrop;
+                    treatedLiquidBackdrop = finalLiquid;
+                    treatedFrostedBackdrop = finalFrosted;
+                    treatedFrostedShader = new android.graphics.BitmapShader(finalFrosted,
+                            android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP);
+                    treatedBackdropKey = key;
+                    LiquidGlassRenderer.invalidateBackdropCache();
+                    if(dockBar != null) dockBar.invalidate();
+                    if(recentSection != null) recentSection.invalidate();
+                    if(oldL != null && oldL != finalLiquid) oldL.recycle();
+                    if(oldF != null && oldF != finalFrosted) oldF.recycle();
+                });
+            } catch(Throwable ignored) {
+                if(outLiquid != null) outLiquid.recycle();
+                if(outFrosted != null) outFrosted.recycle();
+            } finally {
+                if(sharpSnap != null) sharpSnap.recycle();
+                if(blurSnap != null) blurSnap.recycle();
+            }
+        });
     }
 
     private final List<View> iconGlassViews=new ArrayList<>();
@@ -1528,6 +1655,159 @@ public final class MainActivity extends Activity {
         };
     }
 
+    /**
+     * Clock-grade Liquid Glass surface dedicated to the Control Dock and History Dock.
+     * Matches the screensaver clock's crystal-clear optical glass pipeline (transparent full-res
+     * interior + luminous specular caustics & 5-stop chromatic rim) combined with a treatment-synced
+     * perimeter bevel refraction ring that automatically flushes when background treatment changes.
+     */
+    private Drawable dockLiquidGlassDrawable(final View anchor,final float cornerDp) {
+        return new Drawable() {
+            private final android.graphics.Paint p=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.RectF r=new android.graphics.RectF();
+            private final android.graphics.RectF innerGlintRect=new android.graphics.RectF();
+            private final android.graphics.Matrix mat=new android.graphics.Matrix();
+            private final int[] loc=new int[2];
+            private final LiquidPatchState patchState=new LiquidPatchState();
+
+            @Override public void draw(android.graphics.Canvas c) {
+                r.set(getBounds());
+                if(r.width()<=0 || r.height()<=0) return;
+                float rad=px(cornerDp);
+                String style=uiSurfaceStyle();
+                boolean isGlass="glass".equals(style);
+                boolean isSolid="solid".equals(style);
+                int frost=overrideFrostPct>=0?overrideFrostPct:glassFrostDepth();
+                float dockSh=isGlass?Math.max(1.15f,sheenMultiplier()):sheenMultiplier();
+
+                // 1. Optical layer:
+                // - Liquid Glass: interior remains 100% optically transparent so the live full-res
+                //   treated wallpaper shines directly through with zero stale cutout; ONLY the
+                //   refracted chromatic-dispersion bevel ring is layered around the glass rim using
+                //   the treatment-synced dock backdrop buffer.
+                // - Frosted / Matte: samples the treatment-synced frosted buffer aligned to screen.
+                if(isGlass && glassRefractionEnabled() && anchor!=null && screenWidth>0 && screenHeight>0) {
+                    android.graphics.Bitmap dockSrc=treatedLiquidBackdrop!=null?treatedLiquidBackdrop:liquidBackdrop;
+                    String activeKey=treatedLiquidBackdrop!=null?treatedBackdropKey:frostedBackdropKey;
+                    if(dockSrc!=null) {
+                        anchor.getLocationOnScreen(loc);
+                        int iw=Math.round(r.width()), ih=Math.round(r.height());
+                        int dx=Math.abs(patchState.locX-loc[0]);
+                        int dy=Math.abs(patchState.locY-loc[1]);
+                        boolean posChanged=patchState.patch==null || (dx>8 || dy>8);
+                        boolean styleChanged=patchState.patch==null || !activeKey.equals(patchState.key)
+                                || patchState.w!=iw || patchState.h!=ih || Math.abs(patchState.rad-rad)>0.5f
+                                || patchState.frost!=frost || Math.abs(patchState.sheen-dockSh)>0.01f;
+                        if(styleChanged || (posChanged && !isBladeActive)) {
+                            float bevelW=Math.max(px(10f),Math.min(r.height()*0.24f,px(22f)));
+                            float refrH=Math.max(px(16f),Math.min(r.height()*0.34f,px(40f)));
+                            int tintCol=themed(0xFF171114,0xFF0E1725);
+                            float spec=Math.min(0.95f,0.46f*dockSh);
+                            patchState.patch=LiquidGlassRenderer.renderRefractedBevelRing(
+                                    dockSrc,screenWidth,screenHeight,loc[0],loc[1],
+                                    r.width(),r.height(),rad,bevelW,refrH,
+                                    0.16f,1.55f,spec,tintCol,0f,patchState.patch);
+                            patchState.key=activeKey;
+                            patchState.locX=loc[0]; patchState.locY=loc[1];
+                            patchState.w=iw; patchState.h=ih; patchState.rad=rad;
+                            patchState.frost=frost; patchState.sheen=dockSh;
+                        }
+                        if(patchState.patch!=null) {
+                            LiquidGlassRenderer.drawPatch(c,patchState.patch,r,p);
+                        }
+                    }
+                } else if(!isGlass && !isSolid && anchor!=null && screenWidth>0 && screenHeight>0) {
+                    android.graphics.BitmapShader activeFrost=treatedFrostedShader!=null?treatedFrostedShader:frostedShader;
+                    android.graphics.Bitmap activeBmp=treatedFrostedBackdrop!=null?treatedFrostedBackdrop:frostedBackdrop;
+                    if(activeFrost!=null && activeBmp!=null) {
+                        anchor.getLocationOnScreen(loc);
+                        mat.reset();
+                        mat.setScale((float)screenWidth/activeBmp.getWidth(),(float)screenHeight/activeBmp.getHeight());
+                        mat.postTranslate(-loc[0],-loc[1]);
+                        activeFrost.setLocalMatrix(mat);
+                        p.setStyle(android.graphics.Paint.Style.FILL);
+                        p.setShader(activeFrost);
+                        c.drawRoundRect(r,rad,rad,p);
+                        p.setShader(null);
+                    }
+                }
+
+                // 2. Base optical tint (calibrated directly to the screensaver clock glass plaque)
+                int baseRgb=themed(0xFF171114,0xFF0E1725)&0x00FFFFFF;
+                int topAlpha, botAlpha;
+                if(isSolid) {
+                    topAlpha=250; botAlpha=255;
+                } else if(isGlass) {
+                    topAlpha=Math.min(135,28+Math.round(frost*0.95f));
+                    botAlpha=Math.min(165,48+Math.round(frost*1.12f));
+                } else {
+                    topAlpha=Math.min(220,75+Math.round(frost*1.25f));
+                    botAlpha=Math.min(238,115+Math.round(frost*1.15f));
+                }
+                p.setStyle(android.graphics.Paint.Style.FILL);
+                if(patchState.bgShader==null || patchState.bgTop!=r.top || patchState.bgBottom!=r.bottom
+                        || patchState.bgTopCol!=topAlpha || patchState.bgBotCol!=botAlpha) {
+                    patchState.bgShader=new android.graphics.LinearGradient(0,r.top,0,r.bottom,
+                            (topAlpha<<24)|baseRgb,(botAlpha<<24)|baseRgb,android.graphics.Shader.TileMode.CLAMP);
+                    patchState.bgTop=r.top; patchState.bgBottom=r.bottom;
+                    patchState.bgTopCol=topAlpha; patchState.bgBotCol=botAlpha;
+                }
+                p.setShader(patchState.bgShader);
+                c.drawRoundRect(r,rad,rad,p);
+                p.setShader(null);
+
+                // 3. Frosted diffusion veil (Matte / Frosted mode only, matching screensaver clock)
+                if(!isGlass && !isSolid) {
+                    if(patchState.frostVeilShader==null || patchState.fvTop!=r.top || patchState.fvBottom!=r.bottom) {
+                        patchState.frostVeilShader=new android.graphics.LinearGradient(0,r.top,0,r.bottom,
+                                0x48FFFFFF,0x22CBD5E1,android.graphics.Shader.TileMode.CLAMP);
+                        patchState.fvTop=r.top; patchState.fvBottom=r.bottom;
+                    }
+                    p.setStyle(android.graphics.Paint.Style.FILL);
+                    p.setShader(patchState.frostVeilShader);
+                    c.drawRoundRect(r,rad,rad,p);
+                    p.setShader(null);
+                }
+
+                // 4. Specular caustics, inner glass depth glint & beveled rim
+                if(isGlass) {
+                    drawLiquidCausticsAndRim(c,r,rad,false,false,accent(),dockSh,p,patchState);
+                    if(!store.flag("contrast")) {
+                        // Subtle inner top-edge optical thickness glint
+                        float glintInset=Math.max(1.5f,px(2.2f));
+                        innerGlintRect.set(r.left+glintInset,r.top+glintInset,r.right-glintInset,r.bottom-glintInset);
+                        c.save();
+                        c.clipRect(r.left,r.top,r.right,r.top+Math.min(px(28),r.height()*0.34f));
+                        p.setStyle(android.graphics.Paint.Style.STROKE);
+                        p.setStrokeWidth(Math.max(1f,px(1.0f)));
+                        p.setColor(0x34FFFFFF);
+                        c.drawRoundRect(innerGlintRect,Math.max(0f,rad-glintInset),Math.max(0f,rad-glintInset),p);
+                        c.restore();
+                    }
+                } else if(isSolid) {
+                    float sw=Math.max(1f,px(store.flag("contrast")?2f:1.2f));
+                    p.setStyle(android.graphics.Paint.Style.STROKE);
+                    p.setStrokeWidth(sw);
+                    p.setColor(store.flag("contrast")?accent():themed(0x28FFFFFF,0x3547556D));
+                    float inset=sw/2f;
+                    r.inset(inset,inset);
+                    c.drawRoundRect(r,Math.max(0f,rad-inset),Math.max(0f,rad-inset),p);
+                } else {
+                    float sw=Math.max(1f,px(store.flag("contrast")?2f:1.4f));
+                    p.setStyle(android.graphics.Paint.Style.STROKE);
+                    p.setStrokeWidth(sw);
+                    p.setColor(store.flag("contrast")?accent():themed(0x60FFFFFF,0x66CBD5E1));
+                    float inset=sw/2f;
+                    r.inset(inset,inset);
+                    c.drawRoundRect(r,Math.max(0f,rad-inset),Math.max(0f,rad-inset),p);
+                }
+            }
+            @Override public void setAlpha(int a) {}
+            @Override public void setColorFilter(android.graphics.ColorFilter cf) {}
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
+    }
+
     private Drawable glassControlDrawable(final View anchor,final boolean focused,final float cornerDp,
             final int tintCol,final boolean refractBackdrop,final boolean transparentWhenIdle) {
         return new Drawable() {
@@ -1595,7 +1875,8 @@ public final class MainActivity extends Activity {
                 }
 
                 if(isGlass) {
-                    drawLiquidCausticsAndRim(c,r,rad,false,focused,tintCol,sh,p,patchState);
+                    float ctrlSh=focused?Math.max(1.05f,sh):sh;
+                    drawLiquidCausticsAndRim(c,r,rad,false,focused,tintCol,ctrlSh,p,patchState);
                     return;
                 }
 
@@ -2492,7 +2773,8 @@ public final class MainActivity extends Activity {
         if(root!=null) root.setBackground(buildWorkspaceBackground());
         if(homeStageBorder!=null) homeStageBorder.setBackground(buildStageBezelDrawable());
         if(activeBladeBox!=null) activeBladeBox.setBackground(floatingPanelDrawable(activeBladeBox,24f));
-        if(dockBar!=null) dockBar.setBackground(glassPanelDrawable(dockBar,26f,false));
+        if(dockBar!=null) dockBar.setBackground(dockLiquidGlassDrawable(dockBar,26f));
+        if(recentSection!=null) recentSection.setBackground(dockLiquidGlassDrawable(recentSection,26f));
         if(activeBladeAdapter!=null) activeBladeAdapter.notifyDataSetChanged();
     }
 
@@ -2501,7 +2783,8 @@ public final class MainActivity extends Activity {
         if(root!=null) root.setBackground(buildWorkspaceBackground());
         if(homeStageBorder!=null) homeStageBorder.setBackground(buildStageBezelDrawable());
         if(activeBladeBox!=null) activeBladeBox.setBackground(floatingPanelDrawable(activeBladeBox,24f));
-        if(dockBar!=null) dockBar.setBackground(glassPanelDrawable(dockBar,26f,false));
+        if(dockBar!=null) dockBar.setBackground(dockLiquidGlassDrawable(dockBar,26f));
+        if(recentSection!=null) recentSection.setBackground(dockLiquidGlassDrawable(recentSection,26f));
         if(activeBladeAdapter!=null) activeBladeAdapter.notifyDataSetChanged();
         if(activeBladeList!=null) activeBladeList.invalidateViews();
         // Baked glass icons (recents, all apps) carry the glass settings in their cache key: rebuild them
@@ -2889,28 +3172,408 @@ public final class MainActivity extends Activity {
         stage.addView(incoming,stage.indexOfChild(previous)+1,new FrameLayout.LayoutParams(-1,-1));
         int[] wpSizeTrans=targetWallpaperSize(); images.show(incoming,path,wpSizeTrans[0],wpSizeTrans[1]);
     }
+    private static final String[][] TREATMENT_STYLE_CATALOG = {
+            {"§OPTICAL & DEPTH", "", ""},
+            {"none",         "None",            "Pure wallpaper without treatment (Default)"},
+            {"dim",          "Classic Dim",     "Uniform dark veil behind text and tiles"},
+            {"blur",         "Frosted Silk",    "Full optical blur, preserves wallpaper color"},
+            {"depth_split",  "Depth Split",     "Sharp upper artwork, silky blurred app stage"},
+            {"vignette",     "Cinema Vignette", "Clear center, soft perimeter & dock shadow"},
+            {"scrim",        "Horizon Scrim",   "Open upper sky, grounded dark stage below"},
+            {"studio",       "Studio Glass",    "Hybrid soft optical blur & cinema vignette"},
+            {"§LIGHTING & STAGE", "", ""},
+            {"letterbox",    "Letterbox Cinema","Untouched center, feathered top & bottom bars"},
+            {"spotlight",    "Spotlight Focus", "Dramatic museum key-light with OLED edges"},
+            {"ambient_wash", "Ambient Wash",    "Harmonic wallpaper-extracted color atmosphere"},
+            {"aurora_veil",  "Aurora Veil",     "Soft dual-tone chromatic haze over stage"},
+            {"radial_halo",  "Gallery Halo",    "Soft perimeter blur frame, razor-sharp center"},
+            {"§FILM & COLOR GRADES", "", ""},
+            {"noir",          "Monochrome Noir",      "High-contrast silver black-and-white cinema"},
+            {"editorial",     "Muted Editorial",      "Calm matte film desaturation & soft contrast"},
+            {"midnight",      "Midnight Indigo",      "Moonlit deep-slate blue-black evening grade"},
+            {"amber",         "Warm Amber",           "Golden-hour tungsten warmth & cozy shadow"},
+            {"emerald",       "Forest Emerald",       "Deep botanical teal-slate cinematic grade"},
+            {"duotone",       "Obsidian Duotone",     "Wallpaper-tinted monochrome & velvet contrast"},
+            {"teal_orange",   "Hollywood Blockbuster","Cinema teal shadows & warm golden highlights"},
+            {"kodachrome",    "Vintage Slide",        "Rich Kodachrome reds & deep velvet shadows"},
+            {"polaroid",      "Instant Matte",        "Creamy lifted blacks & soft pastel warmth"},
+            {"sepia",         "Archival Sepia",       "Warm silver-halide heirloom bronze monochrome"},
+            {"cyber_neon",    "Neo-Tokyo Neon",       "Electric magenta-cyan night-city contrast"},
+            {"bleach_bypass", "Bleach Bypass",        "Gritty silver-retained high contrast cinema"},
+            {"velvia",        "Chroma Vivid",         "Hyper-lush Velvia landscape slide punch"},
+            {"vintage_fade",  "Sun-Faded 70s",        "Warm retro print haze & nostalgic shadow fade"},
+            {"§NEGATIVE & ARTISTIC", "", ""},
+            {"negative",      "Color Negative",       "Full inverted optical negative film emulation"},
+            {"mono_negative", "Silver Negative",      "Inverted black-and-white darkroom contact sheet"},
+            {"cyanotype",     "Prussian Cyanotype",   "Deep blueprint indigo darkroom sun-print"},
+            {"infrared",      "Aerochrome Infrared",  "Surreal crimson-cobalt false-color film"}
+    };
     private String backgroundTreatment() { return store.value("background_treatment","none"); }
-    private String treatmentStyleName() {
-        String t=backgroundTreatment();
-        switch(t) {
-            case "none": return "None";
-            case "blur": return "Frosted Silk";
-            case "vignette": return "Cinema Vignette";
-            case "scrim": return "Horizon Scrim";
-            case "studio": return "Studio Glass";
-            default: return "none".equals(t) ? "None" : "Classic Dim";
+    private String treatmentStyleName() { return treatmentStyleName(backgroundTreatment()); }
+    private String treatmentStyleName(String t) {
+        for(String[] row:TREATMENT_STYLE_CATALOG) {
+            if(!row[0].startsWith("§") && row[0].equals(t)) return row[1];
         }
+        return "Classic Dim";
+    }
+    private String treatmentStyleDesc(String t) {
+        for(String[] row:TREATMENT_STYLE_CATALOG) {
+            if(!row[0].startsWith("§") && row[0].equals(t)) return row[2];
+        }
+        return "Uniform darkness behind text and tiles";
     }
     private int treatmentIntensity() { return store.number("dimming",0); }
+    private synchronized android.graphics.Bitmap getFeatheredBlurBitmap(String style, android.graphics.Bitmap blurSrc) {
+        if(blurSrc==null || blurSrc.isRecycled()) return null;
+        String key=style+"|"+blurSrc.hashCode()+"|"+blurSrc.getWidth()+"x"+blurSrc.getHeight();
+        if(cachedFeatheredBlur!=null && !cachedFeatheredBlur.isRecycled() && key.equals(cachedFeatheredBlurKey)) {
+            return cachedFeatheredBlur;
+        }
+        try {
+            int w=384, h=216;
+            android.graphics.Bitmap out=android.graphics.Bitmap.createBitmap(w,h,android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas cv=new android.graphics.Canvas(out);
+            android.graphics.Paint bp=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG|android.graphics.Paint.ANTI_ALIAS_FLAG);
+            cv.drawBitmap(blurSrc,null,new android.graphics.Rect(0,0,w,h),bp);
+            android.graphics.Paint mp=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            mp.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
+            if("depth_split".equals(style)) {
+                mp.setShader(new LinearGradient(0,h*0.32f,0,h*0.76f,
+                        new int[]{0x00000000,0x6E000000,0xFF000000},
+                        new float[]{0f,0.52f,1f},Shader.TileMode.CLAMP));
+            } else {
+                mp.setShader(new RadialGradient(w*0.50f,h*0.44f,Math.max(w,h)*0.56f,
+                        new int[]{0x00000000,0x00000000,0xA2000000,0xFF000000},
+                        new float[]{0f,0.42f,0.72f,1f},Shader.TileMode.CLAMP));
+            }
+            cv.drawRect(0,0,w,h,mp);
+            if(cachedFeatheredBlur!=null && cachedFeatheredBlur!=out) cachedFeatheredBlur.recycle();
+            cachedFeatheredBlur=out;
+            cachedFeatheredBlurKey=key;
+            return out;
+        } catch(Throwable ignored) { return null; }
+    }
+    private android.graphics.ColorMatrixColorFilter buildTreatmentColorFilter(String style, int intensity) {
+        if(intensity<=0 || style==null) return null;
+        float f=Math.max(0f,Math.min(1f,intensity/100f));
+        if("noir".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-f);
+            float c=1f+0.18f*f;
+            float t=(-0.5f*c+0.5f)*255f-10f*f;
+            android.graphics.ColorMatrix contrastM=new android.graphics.ColorMatrix(new float[]{
+                    c,0,0,0,t,
+                    0,c,0,0,t,
+                    0,0,c,0,t,
+                    0,0,0,1,0
+            });
+            cm.postConcat(contrastM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("editorial".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.58f*f);
+            float c=1f-0.12f*f;
+            float lift=9f*f;
+            float lum=1f-0.07f*f;
+            android.graphics.ColorMatrix matteM=new android.graphics.ColorMatrix(new float[]{
+                    c*lum,0,0,0,lift,
+                    0,c*lum,0,0,lift,
+                    0,0,c*lum,0,lift,
+                    0,0,0,1,0
+            });
+            cm.postConcat(matteM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("midnight".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.42f*f);
+            android.graphics.ColorMatrix coolM=new android.graphics.ColorMatrix(new float[]{
+                    1f-0.36f*f,0,0,0,-8f*f,
+                    0,1f-0.21f*f,0,0,-4f*f,
+                    0,0,1f-0.02f*f,0,8f*f,
+                    0,0,0,1,0
+            });
+            cm.postConcat(coolM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("amber".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.14f*f);
+            android.graphics.ColorMatrix warmM=new android.graphics.ColorMatrix(new float[]{
+                    1f+0.12f*f,0,0,0,8f*f,
+                    0,1f-0.02f*f,0,0,3f*f,
+                    0,0,1f-0.32f*f,0,-8f*f,
+                    0,0,0,1,0
+            });
+            cm.postConcat(warmM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("emerald".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.32f*f);
+            android.graphics.ColorMatrix emM=new android.graphics.ColorMatrix(new float[]{
+                    1f-0.28f*f,0,0,0,-6f*f,
+                    0,1f-0.04f*f,0,0,4f*f,
+                    0,0,1f-0.09f*f,0,2f*f,
+                    0,0,0,1,0
+            });
+            cm.postConcat(emM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("duotone".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.92f*f);
+            int acc=accent();
+            float ar=((acc>>16)&0xFF)/255f, ag=((acc>>8)&0xFF)/255f, ab=(acc&0xFF)/255f;
+            float maxC=Math.max(0.25f,Math.max(ar,Math.max(ag,ab)));
+            float nr=0.60f+0.45f*(ar/maxC), ng=0.60f+0.45f*(ag/maxC), nb=0.60f+0.45f*(ab/maxC);
+            float mr=1f+(nr-1f)*f, mg=1f+(ng-1f)*f, mb=1f+(nb-1f)*f;
+            float shift=-8f*f;
+            android.graphics.ColorMatrix duoM=new android.graphics.ColorMatrix(new float[]{
+                    mr,0,0,0,shift,
+                    0,mg,0,0,shift,
+                    0,0,mb,0,shift,
+                    0,0,0,1,0
+            });
+            cm.postConcat(duoM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("teal_orange".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f+0.12f*f);
+            android.graphics.ColorMatrix toM=new android.graphics.ColorMatrix(new float[]{
+                    1f+0.14f*f, 0.04f*f,    -0.08f*f,   0,  4f*f,
+                    -0.04f*f,   1f+0.02f*f,  0.04f*f,   0,  1f*f,
+                    -0.12f*f,   0.08f*f,    1f+0.06f*f, 0,  10f*f,
+                    0,          0,           0,         1,  0
+            });
+            cm.postConcat(toM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("kodachrome".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f+0.26f*f);
+            float c=1f+0.14f*f;
+            float off=(-0.5f*c+0.5f)*255f;
+            android.graphics.ColorMatrix kdM=new android.graphics.ColorMatrix(new float[]{
+                    c*(1f+0.09f*f), 0,              0,              0, off+6f*f,
+                    0,              c*(1f+0.01f*f), 0,              0, off+1f*f,
+                    0,              0,              c*(1f-0.14f*f), 0, off-6f*f,
+                    0,              0,              0,              1, 0
+            });
+            cm.postConcat(kdM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("polaroid".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.28f*f);
+            float c=1f-0.16f*f;
+            android.graphics.ColorMatrix polM=new android.graphics.ColorMatrix(new float[]{
+                    c*(1f+0.06f*f), 0,              0,              0, 22f*f,
+                    0,              c*(1f+0.03f*f), 0,              0, 19f*f,
+                    0,              0,              c*(1f-0.08f*f), 0, 14f*f,
+                    0,              0,              0,              1, 0
+            });
+            cm.postConcat(polM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("sepia".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-f);
+            android.graphics.ColorMatrix sepM=new android.graphics.ColorMatrix(new float[]{
+                    1f+0.12f*f, 0,              0,              0,  10f*f,
+                    0,          1f-0.04f*f,     0,              0,  2f*f,
+                    0,          0,              1f-0.34f*f,     0, -10f*f,
+                    0,          0,              0,              1,  0
+            });
+            cm.postConcat(sepM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("cyber_neon".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f+0.36f*f);
+            float c=1f+0.20f*f;
+            float off=(-0.5f*c+0.5f)*255f-10f*f;
+            android.graphics.ColorMatrix cyM=new android.graphics.ColorMatrix(new float[]{
+                    c*(1f+0.08f*f), -0.06f*f,        0.10f*f,       0, off+4f*f,
+                    -0.05f*f,        c*(1f-0.12f*f), 0.08f*f,       0, off-4f*f,
+                    0.08f*f,         0.06f*f,        c*(1f+0.16f*f),0, off+12f*f,
+                    0,               0,              0,             1, 0
+            });
+            cm.postConcat(cyM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("bleach_bypass".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.68f*f);
+            float c=1f+0.32f*f;
+            float off=(-0.5f*c+0.5f)*255f-8f*f;
+            android.graphics.ColorMatrix bbM=new android.graphics.ColorMatrix(new float[]{
+                    c, 0, 0, 0, off,
+                    0, c, 0, 0, off,
+                    0, 0, c*(1f+0.04f*f), 0, off+2f*f,
+                    0, 0, 0, 1, 0
+            });
+            cm.postConcat(bbM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("velvia".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f+0.52f*f);
+            float c=1f+0.14f*f;
+            float off=(-0.5f*c+0.5f)*255f-4f*f;
+            android.graphics.ColorMatrix velM=new android.graphics.ColorMatrix(new float[]{
+                    c, 0, 0, 0, off,
+                    0, c*(1f+0.04f*f), 0, 0, off,
+                    0, 0, c*(1f+0.06f*f), 0, off,
+                    0, 0, 0, 1, 0
+            });
+            cm.postConcat(velM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("vintage_fade".equals(style)) {
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-0.36f*f);
+            float c=1f-0.20f*f;
+            android.graphics.ColorMatrix vfM=new android.graphics.ColorMatrix(new float[]{
+                    c*(1f+0.10f*f), 0.04f*f,        0,              0, 26f*f,
+                    0,              c*(1f+0.02f*f), 0,              0, 18f*f,
+                    0,              0,              c*(1f-0.16f*f), 0, 10f*f,
+                    0,              0,              0,              1, 0
+            });
+            cm.postConcat(vfM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("negative".equals(style)) {
+            // Optical color negative: avoids muddy 50% grey collapse by keeping true inversion
+            // while scaling darkroom contrast, saturation & backlit ceiling smoothly with intensity.
+            float negScale=-(0.66f+0.24f*f);
+            float ceil=190f+42f*f;
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix(new float[]{
+                    negScale, 0,        0,        0, ceil,
+                    0,        negScale, 0,        0, ceil,
+                    0,        0,        negScale, 0, ceil,
+                    0,        0,        0,        1, 0
+            });
+            android.graphics.ColorMatrix sat=new android.graphics.ColorMatrix();
+            sat.setSaturation(0.88f+0.26f*f);
+            cm.postConcat(sat);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("mono_negative".equals(style)) {
+            // Silver-halide darkroom X-ray / contact-sheet negative
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(0f);
+            float negScale=-(0.64f+0.28f*f);
+            float ceil=186f+44f*f;
+            android.graphics.ColorMatrix inv=new android.graphics.ColorMatrix(new float[]{
+                    negScale, 0,        0,        0, ceil-4f,
+                    0,        negScale, 0,        0, ceil-1f,
+                    0,        0,        negScale, 0, ceil+6f,
+                    0,        0,        0,        1, 0
+            });
+            cm.postConcat(inv);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("cyanotype".equals(style)) {
+            // Prussian-blue darkroom blueprint print
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix();
+            cm.setSaturation(1f-f);
+            android.graphics.ColorMatrix cyM=new android.graphics.ColorMatrix(new float[]{
+                    1f-0.76f*f, 0,          0,          0, -10f*f,
+                    0,          1f-0.36f*f, 0,          0,  2f*f,
+                    0,          0,          1f+0.12f*f, 0,  26f*f,
+                    0,          0,          0,          1,  0
+            });
+            cm.postConcat(cyM);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        if("infrared".equals(style)) {
+            // Kodak Aerochrome surreal crimson-magenta & cobalt false-color infrared swap
+            float k=1f-f;
+            android.graphics.ColorMatrix cm=new android.graphics.ColorMatrix(new float[]{
+                    k+0.15f*f,  0.95f*f,   -0.12f*f,  0,  8f*f,
+                    0.18f*f,    k+0.08f*f,  0.65f*f,  0, -8f*f,
+                    0.55f*f,   -0.18f*f,    k+0.62f*f,0,  6f*f,
+                    0,          0,          0,        1,  0
+            });
+            android.graphics.ColorMatrix sat=new android.graphics.ColorMatrix();
+            sat.setSaturation(1f+0.20f*f);
+            cm.postConcat(sat);
+            return new android.graphics.ColorMatrixColorFilter(cm);
+        }
+        return null;
+    }
     private Drawable buildTreatmentDrawable(String style,int intensity,int width,int height) {
         if("none".equals(style) || intensity<=0) return new ColorDrawable(Color.TRANSPARENT);
         final int alpha=Math.round(intensity*2.55f);
+        final float f=Math.max(0f,Math.min(1f,intensity/100f));
         if("dim".equals(style)) {
             return new ColorDrawable(Color.argb(alpha,0,0,0));
         }
         if("blur".equals(style)) {
             int veilAlpha=Math.round(alpha*0.35f);
             return new ColorDrawable(Color.argb(veilAlpha,0,0,0));
+        }
+        if("depth_split".equals(style)) {
+            final android.graphics.Bitmap blurSrc="photo".equals(store.value("background","app_glow"))
+                    ?(blurredWallpaperBackdrop!=null?blurredWallpaperBackdrop:frostedBackdrop):frostedBackdrop;
+            final android.graphics.Bitmap feathered=getFeatheredBlurBitmap("depth_split",blurSrc);
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    if(feathered!=null && !feathered.isRecycled()) {
+                        paint.setShader(null);
+                        paint.setAlpha(Math.min(255,Math.round(alpha*1.08f)));
+                        c.drawBitmap(feathered,null,rect,paint);
+                        paint.setAlpha(255);
+                    }
+                    LinearGradient floor=new LinearGradient(0,h*0.44f,0,h,
+                            new int[]{0x00000000,Color.argb(Math.round(alpha*0.24f),6,10,18),Color.argb(Math.round(alpha*0.60f),5,8,15)},
+                            new float[]{0f,0.52f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(floor);
+                    c.drawRect(0,h*0.44f,w,h,paint);
+                    paint.setShader(null);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
+        if("radial_halo".equals(style)) {
+            final android.graphics.Bitmap blurSrc="photo".equals(store.value("background","app_glow"))
+                    ?(blurredWallpaperBackdrop!=null?blurredWallpaperBackdrop:frostedBackdrop):frostedBackdrop;
+            final android.graphics.Bitmap feathered=getFeatheredBlurBitmap("radial_halo",blurSrc);
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    if(feathered!=null && !feathered.isRecycled()) {
+                        paint.setShader(null);
+                        paint.setAlpha(Math.min(255,Math.round(alpha*1.08f)));
+                        c.drawBitmap(feathered,null,rect,paint);
+                        paint.setAlpha(255);
+                    }
+                    float cx=w*0.50f, cy=h*0.44f, radius=Math.max(w,h)*0.68f;
+                    RadialGradient rim=new RadialGradient(cx,cy,radius,
+                            new int[]{0x00000000,0x00000000,Color.argb(Math.round(alpha*0.32f),0,0,0),Color.argb(Math.round(alpha*0.64f),0,0,0)},
+                            new float[]{0f,0.48f,0.78f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(rim);
+                    c.drawRect(rect,paint);
+                    paint.setShader(null);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
         }
         if("vignette".equals(style)) {
             return new Drawable() {
@@ -2981,6 +3644,177 @@ public final class MainActivity extends Activity {
                 @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
             };
         }
+        if("letterbox".equals(style)) {
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    LinearGradient grad=new LinearGradient(0,0,0,h,
+                            new int[]{
+                                    Color.argb(Math.round(alpha*0.82f),4,6,11),
+                                    Color.argb(Math.round(alpha*0.26f),4,6,11),
+                                    0x00000000,
+                                    0x00000000,
+                                    Color.argb(Math.round(alpha*0.36f),4,6,11),
+                                    Color.argb(Math.round(alpha*0.92f),4,6,11)
+                            },
+                            new float[]{0f,0.16f,0.30f,0.62f,0.78f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(grad);
+                    c.drawRect(rect,paint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
+        if("spotlight".equals(style)) {
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    float cx=w*0.48f, cy=h*0.38f;
+                    float radius=Math.max(w,h)*0.60f;
+                    int keyWarm=Color.argb(Math.round(24*f),255,244,224);
+                    int midDark=Color.argb(Math.min(242,Math.round(alpha*0.62f)),2,4,8);
+                    int edgeDark=Color.argb(Math.min(246,Math.round(alpha*1.12f)),2,3,6);
+                    RadialGradient radial=new RadialGradient(cx,cy,radius,
+                            new int[]{keyWarm,0x00000000,midDark,edgeDark},
+                            new float[]{0f,0.34f,0.68f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(radial);
+                    c.drawRect(rect,paint);
+                    LinearGradient shelf=new LinearGradient(0,h*0.60f,0,h,
+                            0x00000000,Color.argb(Math.min(240,Math.round(alpha*0.86f)),2,3,6),Shader.TileMode.CLAMP);
+                    paint.setShader(shelf);
+                    c.drawRect(0,h*0.60f,w,h,paint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
+        if("ambient_wash".equals(style)) {
+            final int acc=accent();
+            final int wr=((acc>>16)&0xFF), wg=((acc>>8)&0xFF), wb=(acc&0xFF);
+            final int dr=Math.round(wr*0.26f+8f), dg=Math.round(wg*0.26f+10f), db=Math.round(wb*0.26f+18f);
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    LinearGradient wash=new LinearGradient(0,0,w*0.25f,h,
+                            new int[]{
+                                    Color.argb(Math.round(alpha*0.42f),dr,dg,db),
+                                    Color.argb(Math.round(alpha*0.56f),dr,dg,db),
+                                    Color.argb(Math.round(alpha*0.84f),Math.max(4,dr/2),Math.max(5,dg/2),Math.max(8,db/2))
+                            },
+                            new float[]{0f,0.55f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(wash);
+                    c.drawRect(rect,paint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
+        if("aurora_veil".equals(style)) {
+            final int acc1=accent();
+            final float[] hsv=new float[3];
+            Color.colorToHSV(acc1,hsv);
+            hsv[0]=(hsv[0]+52f)%360f;
+            hsv[1]=Math.min(0.88f,Math.max(0.35f,hsv[1]));
+            hsv[2]=Math.min(0.75f,Math.max(0.35f,hsv[2]));
+            final int acc2=Color.HSVToColor(hsv);
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    RadialGradient g1=new RadialGradient(w*0.18f,h*0.16f,Math.max(w,h)*0.64f,
+                            Color.argb(Math.round(alpha*0.38f),(acc1>>16)&0xFF,(acc1>>8)&0xFF,acc1&0xFF),
+                            0x00000000,Shader.TileMode.CLAMP);
+                    paint.setShader(g1);
+                    c.drawRect(rect,paint);
+                    RadialGradient g2=new RadialGradient(w*0.86f,h*0.24f,Math.max(w,h)*0.58f,
+                            Color.argb(Math.round(alpha*0.34f),(acc2>>16)&0xFF,(acc2>>8)&0xFF,acc2&0xFF),
+                            0x00000000,Shader.TileMode.CLAMP);
+                    paint.setShader(g2);
+                    c.drawRect(rect,paint);
+                    LinearGradient stage=new LinearGradient(0,h*0.48f,0,h,
+                            new int[]{0x00000000,Color.argb(Math.round(alpha*0.74f),6,10,20)},
+                            new float[]{0f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(stage);
+                    c.drawRect(0,h*0.48f,w,h,paint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
+        if("noir".equals(style) || "editorial".equals(style) || "midnight".equals(style)
+                || "amber".equals(style) || "emerald".equals(style) || "duotone".equals(style)
+                || "teal_orange".equals(style) || "kodachrome".equals(style) || "polaroid".equals(style)
+                || "sepia".equals(style) || "cyber_neon".equals(style) || "bleach_bypass".equals(style)
+                || "velvia".equals(style) || "vintage_fade".equals(style) || "negative".equals(style)
+                || "mono_negative".equals(style) || "cyanotype".equals(style) || "infrared".equals(style)) {
+            final boolean isNeg="negative".equals(style)||"mono_negative".equals(style);
+            final int tintR="midnight".equals(style)||"cyanotype".equals(style)?4
+                    :"amber".equals(style)||"sepia".equals(style)||"vintage_fade".equals(style)?24
+                    :"emerald".equals(style)||"teal_orange".equals(style)?4
+                    :"cyber_neon".equals(style)||"infrared".equals(style)?22:6;
+            final int tintG="midnight".equals(style)?14
+                    :"cyanotype".equals(style)?18
+                    :"amber".equals(style)||"sepia".equals(style)||"vintage_fade".equals(style)?12
+                    :"emerald".equals(style)||"teal_orange".equals(style)?20
+                    :"cyber_neon".equals(style)||"infrared".equals(style)?6:7;
+            final int tintB="midnight".equals(style)?34
+                    :"cyanotype".equals(style)?44
+                    :"amber".equals(style)||"sepia".equals(style)?4
+                    :"emerald".equals(style)?16
+                    :"teal_orange".equals(style)?26
+                    :"cyber_neon".equals(style)?34:10;
+            final float rimScale=isNeg?0.58f:"editorial".equals(style)||"polaroid".equals(style)?0.40f
+                    :"amber".equals(style)||"kodachrome".equals(style)?0.50f
+                    :"midnight".equals(style)||"cyanotype".equals(style)||"cyber_neon".equals(style)?0.56f:0.46f;
+            final float shelfScale=isNeg?0.68f:0.46f;
+            final int topScrimA=isNeg?Math.round(alpha*0.42f):0;
+            return new Drawable() {
+                private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG);
+                private final RectF rect=new RectF();
+                @Override public void draw(Canvas c) {
+                    rect.set(getBounds());
+                    float w=rect.width(), h=rect.height();
+                    if(w<=0||h<=0) return;
+                    if(topScrimA>0) {
+                        LinearGradient topG=new LinearGradient(0,0,0,h*0.30f,
+                                Color.argb(topScrimA,4,6,12),0x00000000,Shader.TileMode.CLAMP);
+                        paint.setShader(topG);
+                        c.drawRect(0,0,w,h*0.30f,paint);
+                    }
+                    RadialGradient rim=new RadialGradient(w*0.50f,h*0.42f,Math.max(w,h)*0.74f,
+                            new int[]{0x00000000,Color.argb(Math.round(alpha*rimScale*0.45f),tintR,tintG,tintB),Color.argb(Math.round(alpha*rimScale),tintR,tintG,tintB)},
+                            new float[]{0f,0.58f,1f},Shader.TileMode.CLAMP);
+                    paint.setShader(rim);
+                    c.drawRect(rect,paint);
+                    LinearGradient shelf=new LinearGradient(0,h*0.62f,0,h,
+                            0x00000000,Color.argb(Math.round(alpha*shelfScale),tintR,tintG,tintB),Shader.TileMode.CLAMP);
+                    paint.setShader(shelf);
+                    c.drawRect(0,h*0.62f,w,h,paint);
+                }
+                @Override public void setAlpha(int a) {}
+                @Override public void setColorFilter(ColorFilter cf) {}
+                @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
+            };
+        }
         return new ColorDrawable(Color.argb(alpha,0,0,0));
     }
     private void syncTreatmentLayers() {
@@ -2989,10 +3823,17 @@ public final class MainActivity extends Activity {
         int intensity=overrideTreatmentIntensity>=0?overrideTreatmentIntensity:treatmentIntensity();
         if(store.flag("contrast")) intensity=Math.max(55,intensity);
 
+        android.graphics.ColorMatrixColorFilter cf="none".equals(style)?null:buildTreatmentColorFilter(style,intensity);
+        if(wallpaperImageView!=null) wallpaperImageView.setColorFilter(cf);
+        if(treatmentBlurLayer!=null) treatmentBlurLayer.setColorFilter(cf);
+
         if("none".equals(style)) {
             if(treatmentBlurLayer!=null) treatmentBlurLayer.setVisibility(View.GONE);
             if(wallpaperImageView!=null) wallpaperImageView.setAlpha(1f);
             treatmentOverlayLayer.setVisibility(View.GONE);
+            rebuildTreatedDockBackdrops(false);
+            if(dockBar!=null) dockBar.invalidate();
+            if(recentSection!=null) recentSection.invalidate();
             return;
         }
 
@@ -3023,6 +3864,9 @@ public final class MainActivity extends Activity {
         } else {
             treatmentOverlayLayer.setVisibility(View.GONE);
         }
+        rebuildTreatedDockBackdrops(false);
+        if(dockBar!=null) dockBar.invalidate();
+        if(recentSection!=null) recentSection.invalidate();
     }
     private boolean backgroundGlow(){return "app_glow".equals(store.value("background","app_glow"));}
     private void updateAmbientInPlace(){
@@ -3767,7 +4611,7 @@ public final class MainActivity extends Activity {
         recentSection.setClipChildren(false);
         recentSection.setClipToPadding(false);
         recentSection.setPadding(px(12),px(12),px(12),px(12));
-        recentSection.setBackground(glassPanelDrawable(recentSection,26f,false));
+        recentSection.setBackground(dockLiquidGlassDrawable(recentSection,26f));
         iconGlassViews.add(recentSection);
 
         int width=Math.max(px(320),drawerWidth()-px(24));
@@ -5728,7 +6572,7 @@ public final class MainActivity extends Activity {
         FrameLayout shell=new FrameLayout(this);
         dockBar=shell;
         shell.setClipChildren(false); shell.setClipToPadding(false);
-        shell.setBackground(glassPanelDrawable(shell,26f,false));
+        shell.setBackground(dockLiquidGlassDrawable(shell,26f));
         View lens=new View(this);
         lens.setAlpha(0f);
         lens.setClickable(false); lens.setFocusable(false);
@@ -6304,7 +7148,7 @@ public final class MainActivity extends Activity {
         recentSection=new LinearLayout(this);recentSection.setOrientation(LinearLayout.VERTICAL);
         recentSection.setClipChildren(false);recentSection.setClipToPadding(false);
         recentSection.setPadding(px(12),px(12),px(12),px(12));
-        recentSection.setBackground(glassPanelDrawable(recentSection,26f,false));
+        recentSection.setBackground(dockLiquidGlassDrawable(recentSection,26f));
         final LinearLayout section=recentSection;
         final FrameLayout viewport=new FrameLayout(this);
         viewport.setClipChildren(false);viewport.setClipToPadding(false);
@@ -9129,6 +9973,8 @@ public final class MainActivity extends Activity {
         sb.append("\"sceneLabel\":\"").append(jsonEscape(sceneSummary())).append("\",");
         sb.append("\"autoDayNight\":").append(store.flag("scene_auto_day_night",false)).append(',');
         sb.append("\"background\":\"").append(jsonEscape(store.value("background","app_glow"))).append("\",");
+        sb.append("\"backgroundTreatment\":\"").append(jsonEscape(backgroundTreatment())).append("\",");
+        sb.append("\"treatmentIntensity\":").append(treatmentIntensity()).append(',');
         sb.append("\"theme\":\"").append(jsonEscape(store.value("theme","wallpaper"))).append("\",");
         sb.append("\"uiSurfaceStyle\":\"").append(jsonEscape(uiSurfaceStyle())).append("\",");
         sb.append("\"glassFrost\":").append(glassFrostDepth()).append(',');
@@ -9189,6 +10035,10 @@ public final class MainActivity extends Activity {
             if(!k.isEmpty()) {
                 store.set(k,v);
                 if("focus_motion_style".equals(k)) previewMotionStyleOverride=null;
+                if("background_treatment".equals(k)) {
+                    overrideTreatmentStyle=null; overrideTreatmentIntensity=-1;
+                    if(!"none".equals(v) && store.number("dimming",0)==0) store.setNumber("dimming",45);
+                }
                 if(k.startsWith("icon_")) IconStylingEngine.clearCache();
                 if("ui_sounds_pack".equals(k)) {
                     if(UiSoundEngine.PACK_NONE.equals(v)) {
@@ -9926,34 +10776,57 @@ public final class MainActivity extends Activity {
         refreshQrUi.run();
     }
     private void treatmentStyleChoice(Runnable back) {
-        String[] keys={"none","dim","blur","vignette","scrim","studio"};
-        String[] titles={
-                "None · Pure wallpaper without treatment (Default)",
-                "Classic Dim · Uniform dark veil",
-                "Frosted Silk · Optical blur, keeps wallpaper color",
-                "Cinema Vignette · Clear center, edge & dock shadow",
-                "Horizon Scrim · Open sky, dark stage for apps",
-                "Studio Glass · Hybrid soft blur & vignette"
-        };
-        int current=0;
+        final String title="Treatment style";
         String curKey=backgroundTreatment();
-        for(int i=0;i<keys.length;i++) if(keys[i].equals(curKey)) { current=i; break; }
-        choice("Treatment style",titles,current,idx->{
-            store.set("background_treatment",keys[idx]);
-            if(!"none".equals(keys[idx]) && store.number("dimming",0)==0) store.setNumber("dimming",40);
-            updateBackgroundInPlace();
-        },back);
+        if(!menuScrollHistory.containsKey(title)) {
+            for(int i=0;i<TREATMENT_STYLE_CATALOG.length;i++) {
+                if(curKey.equals(TREATMENT_STYLE_CATALOG[i][0])) {
+                    menuScrollHistory.put(title,new int[]{i,0});
+                    break;
+                }
+            }
+        }
+        final Runnable[] self=new Runnable[1];
+        self[0]=()->{
+            String active=backgroundTreatment();
+            List<String> labels=new ArrayList<>();
+            List<Runnable> actions=new ArrayList<>();
+            List<String> rowIds=new ArrayList<>();
+            for(String[] row:TREATMENT_STYLE_CATALOG) {
+                if(row[0].startsWith("§")) {
+                    add(labels,actions,row[0],null);
+                    rowIds.add(null);
+                } else {
+                    final String key=row[0];
+                    final String display=row[1]+" · "+row[2];
+                    rowIds.add(key);
+                    add(labels,actions,(key.equals(active)?"✓ ":"○ ")+display,()->{
+                        overrideTreatmentStyle=null;
+                        overrideTreatmentIntensity=-1;
+                        store.set("background_treatment",key);
+                        if(!"none".equals(key) && store.number("dimming",0)==0) store.setNumber("dimming",45);
+                        updateBackgroundInPlace();
+                        self[0].run();
+                    });
+                }
+            }
+            treatmentStyleRowIds=rowIds;
+            menu(title,labels,actions,()->{
+                treatmentStyleRowIds=null;
+                overrideTreatmentStyle=null;
+                overrideTreatmentIntensity=-1;
+                syncTreatmentLayers();
+                if(back!=null) back.run();
+            });
+        };
+        self[0].run();
     }
     private void treatmentIntensityDialog(Runnable back) {
         LinearLayout box=new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL);
         final int initial=treatmentIntensity();
         TextView value=text("Intensity · "+initial+"%",22,foreground()); value.setTypeface(medium);
         box.addView(value);
-        String subDesc="none".equals(backgroundTreatment())?"No treatment applied to background":
-                "dim".equals(backgroundTreatment())?"Uniform darkness behind text and tiles":
-                "blur".equals(backgroundTreatment())?"Optical diffusion softness":
-                "vignette".equals(backgroundTreatment())?"Perimeter and dock shadow depth":
-                "scrim".equals(backgroundTreatment())?"Content stage gradient depth":"Hybrid diffusion and vignette depth";
+        String subDesc=treatmentStyleName()+" · "+treatmentStyleDesc(backgroundTreatment());
         TextView sub=text(subDesc,18,muted());
         LinearLayout.LayoutParams subParams=new LinearLayout.LayoutParams(-1,-2); subParams.topMargin=px(6); subParams.bottomMargin=px(20);
         box.addView(sub,subParams);
@@ -12102,6 +12975,7 @@ public final class MainActivity extends Activity {
         overrideFrostPct=-1;
         overrideTreatmentStyle=null;
         overrideTreatmentIntensity=-1;
+        treatmentStyleRowIds=null;
         syncTreatmentLayers();
         activeBladeBox=null;
         phoneDropPanelListener=null;phoneDropAddressUi=null;
@@ -12493,6 +13367,14 @@ public final class MainActivity extends Activity {
                         String hoveredMotion=motionStyleRowIds.get(pos);
                         if(hoveredMotion!=null) {
                             startMotionPreviewLoop("All Apps motion style".equals(title),hoveredMotion);
+                        }
+                    } else if("Treatment style".equals(title) && treatmentStyleRowIds!=null
+                            && pos>=0 && pos<treatmentStyleRowIds.size()) {
+                        String hoveredTreatment=treatmentStyleRowIds.get(pos);
+                        if(hoveredTreatment!=null) {
+                            overrideTreatmentStyle=hoveredTreatment;
+                            overrideTreatmentIntensity=(!"none".equals(hoveredTreatment) && treatmentIntensity()==0)?55:-1;
+                            syncTreatmentLayers();
                         }
                     }
                     if(sfx!=null) {
