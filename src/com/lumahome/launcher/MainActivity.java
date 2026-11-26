@@ -123,6 +123,7 @@ public final class MainActivity extends Activity {
     private String lastBladeTitle="";
     private int lastBladeSelection=0, bladeGeneration=0;
     private SpringStage homeSpringStage, drawerSpringStage, recentSpringStage, previewSpringStage;
+    private View bladePreviewTile;
     private final List<SpringStage> recommendationSpringStages=new ArrayList<>();
     private DockSpringLens dockSpringLens;
     private View dockBar, searchBar, activeBladeBox;
@@ -219,7 +220,7 @@ public final class MainActivity extends Activity {
         getWindow().setBackgroundDrawable(new ColorDrawable(0xFF000000));
         getWindow().setFormat(PixelFormat.OPAQUE);
         getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
-        store=new LauncherStore(this); sfx=new UiSoundEngine(this,store); catalog=new AppCatalog(this); BillingManager.get(this,store);
+        store=new LauncherStore(this); migrateSectionPrefs(); sfx=new UiSoundEngine(this,store); catalog=new AppCatalog(this); BillingManager.get(this,store);
         images=new ImageLoader(this); recommendations=new RecommendationRepository(this); weatherService=new WeatherService();
         if (state!=null) { imageTarget=state.getString("imageTarget",""); drawer=state.getBoolean("drawer"); }
         refreshApps(); applyIntent(getIntent()); initializeFavorites(); syncSystemSoundMuting();
@@ -591,12 +592,70 @@ public final class MainActivity extends Activity {
         }
         return "Apps";
     }
+    private String sk(boolean allApps, String key) { return allApps ? ("drawer_" + key) : key; }
+    private void migrateSectionPrefs() {
+        if (store == null || store.flag("section_prefs_v1", false)) return;
+        String[] strKeys = {
+                "icon_style", "icon_color", "icon_shape", "icon_background", "icon_effects",
+                "focus_border_fit", "focus_motion_style", "focus_glass_style", "glow_color_mode"
+        };
+        for (String k : strKeys) {
+            if (store.prefs.contains(k) && !store.prefs.contains("drawer_" + k)) {
+                store.set("drawer_" + k, store.value(k, ""));
+            }
+        }
+        String[] intKeys = {
+                "icon_size_pct", "focus_zoom_mode", "focus_spring_speed",
+                "glow_intensity", "glow_radius", "glow_custom_hue", "columns"
+        };
+        for (String k : intKeys) {
+            if (store.prefs.contains(k) && !store.prefs.contains("drawer_" + k)) {
+                store.setNumber("drawer_" + k, store.number(k, 0));
+            }
+        }
+        String[] boolKeys = {
+                "ambient_glow", "focus_kinetic_momentum", "focus_parallax", "focus_slide_labels", "labels"
+        };
+        for (String k : boolKeys) {
+            if (store.prefs.contains(k) && !store.prefs.contains("drawer_" + k)) {
+                store.setFlag("drawer_" + k, store.flag(k, false));
+            }
+        }
+        store.setFlag("section_prefs_v1", true);
+    }
+    private void copyHomeIconsToAllApps() {
+        store.set("drawer_icon_style", store.value("icon_style", "brand"));
+        store.set("drawer_icon_color", store.value("icon_color", "original"));
+        store.set("drawer_icon_shape", store.value("icon_shape", "circle"));
+        store.setNumber("drawer_icon_size_pct", store.number("icon_size_pct", 100));
+        store.set("drawer_icon_background", store.value("icon_background", "auto"));
+        store.set("drawer_icon_effects", store.value("icon_effects", "shadow"));
+        store.set("drawer_focus_border_fit", store.value("focus_border_fit", "spaced"));
+    }
+    private void copyHomeFocusToAllApps() {
+        store.set("drawer_focus_motion_style", store.value("focus_motion_style", "liquid"));
+        store.setNumber("drawer_focus_spring_speed", store.number("focus_spring_speed", 100));
+        store.set("drawer_focus_glass_style", store.value("focus_glass_style", "full"));
+        store.set("drawer_focus_border_fit", store.value("focus_border_fit", "spaced"));
+        store.setNumber("drawer_focus_zoom_mode", store.number("focus_zoom_mode", 1));
+        store.setFlag("drawer_focus_kinetic_momentum", store.flag("focus_kinetic_momentum", true));
+        store.setFlag("drawer_focus_parallax", store.flag("focus_parallax", true));
+        store.setFlag("drawer_focus_slide_labels", store.flag("focus_slide_labels", true));
+    }
+    private void copyHomeGlowToAllApps() {
+        store.setFlag("drawer_ambient_glow", store.flag("ambient_glow", false));
+        store.setNumber("drawer_glow_intensity", store.number("glow_intensity", 10));
+        store.setNumber("drawer_glow_radius", store.number("glow_radius", 20));
+        store.set("drawer_glow_color_mode", store.value("glow_color_mode", "auto"));
+        store.setNumber("drawer_glow_custom_hue", store.number("glow_custom_hue", 190));
+    }
     private boolean isHomeGrid() {
         String layout = store.value("home_layout", "single");
         return "grid".equals(layout) || "two_rows".equals(layout);
     }
     private String homeLayoutSummary() {
-        return (isHomeGrid() ? "Grid dock" : "Single-row dock") + (store.flag("group_utilities", true) ? " · Utilities" : "");
+        String base = isHomeGrid() ? ("Grid dock · " + columns(false) + " cols") : "Single-row dock";
+        return base + (store.flag("group_utilities", true) ? " · Utilities" : "");
     }
     private String drawerLayoutSummary() {
         String drawerSort = store.value("drawer_sort", "alpha");
@@ -604,7 +663,7 @@ public final class MainActivity extends Activity {
                            "recent".equals(drawerSort) ? "Recent" :
                            "custom".equals(drawerSort) ? "Custom" : "A–Z";
         int hidden = store.list("hidden_apps").size();
-        return sortLabel + " · " + columns() + " cols" + (hidden > 0 ? " · " + hidden + " hidden" : "");
+        return sortLabel + " · " + columns(true) + " cols" + (hidden > 0 ? " · " + hidden + " hidden" : "");
     }
     private String appLayoutSummary() {
         return homeLayoutSummary() + " | " + drawerLayoutSummary();
@@ -614,7 +673,8 @@ public final class MainActivity extends Activity {
         return store.value("name."+pkg,app==null?pkg:app.originalName);
     }
     private int px(float value) { return Math.max(1,Math.round(value*scale)); }
-    private int columns() { return store.number("columns",6); }
+    private int columns() { return columns(false); }
+    private int columns(boolean allApps) { return store.number(sk(allApps, "columns"), 6); }
     private int innerWidth() { return screenWidth-px(192); }
     private int drawerWidth() { return screenWidth-px(192); }
     private int recommendationSize() {return Math.max(0,Math.min(3,store.number("recommendation_size",1)));}
@@ -1072,6 +1132,9 @@ public final class MainActivity extends Activity {
     }
 
     private Drawable iconBevelRefractionDrawable(final View anchor) {
+        return iconBevelRefractionDrawable(anchor, false);
+    }
+    private Drawable iconBevelRefractionDrawable(final View anchor, final boolean allApps) {
         return new Drawable() {
             private final android.graphics.Paint p=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             private final android.graphics.RectF r=new android.graphics.RectF();
@@ -1082,7 +1145,7 @@ public final class MainActivity extends Activity {
                 r.set(getBounds());
                 if(r.width()<=0 || r.height()<=0 || anchor==null || screenWidth<=0 || screenHeight<=0) return;
                 if(!glassRefractionEnabled() || liquidBackdrop==null) return;
-                float rad=iconShapeRadius(r.width(),r.height());
+                float rad=iconShapeRadius(r.width(),r.height(),allApps);
                 anchor.getLocationOnScreen(loc);
                 int iw=Math.round(r.width()), ih=Math.round(r.height());
                 int frost=overrideFrostPct>=0?overrideFrostPct:glassFrostDepth();
@@ -2368,6 +2431,7 @@ public final class MainActivity extends Activity {
             return;
         }
         stopSpringStages();
+        bladePreviewTile=null;
         homeSpringStage=null; drawerSpringStage=null; recentSpringStage=null; dockSpringLens=null;
         if(dockBar!=null && dockBar.getParent() instanceof ViewGroup) {
             ((ViewGroup)dockBar.getParent()).removeView(dockBar);
@@ -2409,7 +2473,7 @@ public final class MainActivity extends Activity {
         String iconGlassSig=glassFrostDepth()+":"+glassSheenMode()+":"+Integer.toHexString(themed(0xFF171114,0xFF0E1725))+":"+store.flag("contrast");
         boolean iconGlassChanged=lastIconGlassSig!=null && !iconGlassSig.equals(lastIconGlassSig);
         lastIconGlassSig=iconGlassSig;
-        if(iconGlassChanged && IconStylingEngine.usesGlassPlate(iconConfig())) rebuildContentInPlace();
+        if(iconGlassChanged && (IconStylingEngine.usesGlassPlate(iconConfig(false)) || IconStylingEngine.usesGlassPlate(iconConfig(true)))) rebuildContentInPlace();
     }
     private String lastIconGlassSig;
 
@@ -3051,25 +3115,25 @@ public final class MainActivity extends Activity {
                 if(i+1<favorite.size())tileParams.rightMargin=iconSpacing;
                 appsRow.addView(tile,tileParams);appViews.add(tile);navigationRow.add(tile);
             }
-            homeSpringStage=new SpringStage(appsRow,true);
+            homeSpringStage=new SpringStage(appsRow,true,false);
             appsScroll.addView(homeSpringStage.host);
             LinearLayout.LayoutParams appsParams=new LinearLayout.LayoutParams(screenWidth,-2);
             appsParams.leftMargin=-px(96);appsParams.rightMargin=-px(96);
             appsParams.topMargin=px(40)-rowTopPad;appsParams.bottomMargin=px(18)-rowBotPad;
             homePage.addView(appsScroll,appsParams);
         } else {
-            int count=columns();
+            int count=columns(false);
             int width=innerWidth();
             int baseIconSize=px(count==4?168:count==8?104:136);
-            float sizeScale=iconSizeScale();
+            float sizeScale=iconSizeScale(false);
             int iconSize=Math.round(baseIconSize*sizeScale);
             int totalTilesWidth=count*iconSize;
             int gap=count>1?Math.max(px(16),(width-totalTilesWidth)/(count-1)):px(32);
             LinearLayout gridBox=new LinearLayout(this);
             gridBox.setOrientation(LinearLayout.VERTICAL);
             gridBox.setClipChildren(false);gridBox.setClipToPadding(false);
-            int gridTopPad=Math.max(px(48),px(glowRadiusSetting()+20));
-            int gridBotPad=Math.max(px(24),px(glowRadiusSetting()));
+            int gridTopPad=Math.max(px(48),px(glowRadiusSetting(false)+20));
+            int gridBotPad=Math.max(px(24),px(glowRadiusSetting(false)));
             gridBox.setPadding(0,gridTopPad,0,gridBotPad);
             LinearLayout currentRow=null;
             List<View> currentNav=null;
@@ -3091,7 +3155,7 @@ public final class MainActivity extends Activity {
                 appViews.add(tile);
                 currentNav.add(tile);
             }
-            homeSpringStage=new SpringStage(gridBox,true);
+            homeSpringStage=new SpringStage(gridBox,true,false);
             LinearLayout.LayoutParams gridParams=new LinearLayout.LayoutParams(-1,-2);
             gridParams.topMargin=px(16)-gridTopPad;
             gridParams.bottomMargin=px(16);
@@ -3577,10 +3641,10 @@ public final class MainActivity extends Activity {
         iconGlassViews.add(recentSection);
 
         int width=Math.max(px(320),drawerWidth()-px(24));
-        int gap=px(24), safeEdge=Math.max(px(24),px(glowRadiusSetting()+8));
+        int gap=px(24), safeEdge=Math.max(px(24),px(glowRadiusSetting(true)+8));
         int maxCardHeight=px(220);
         int maxCardWidth=Math.round(maxCardHeight*16f/9f);
-        RecentShortcutLayout.Plan plan=RecentShortcutLayout.fit(width,recent.size(),px(280),maxCardWidth,gap,safeEdge,Math.max(1f,focusZoomScale(true)));
+        RecentShortcutLayout.Plan plan=RecentShortcutLayout.fit(width,recent.size(),px(280),maxCardWidth,gap,safeEdge,Math.max(1f,focusZoomScale(true,true)));
         LinearLayout row=new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -3595,7 +3659,7 @@ public final class MainActivity extends Activity {
             int cardWidth=plan.widths[i];
             int cardHeight=Math.min(maxCardHeight,Math.max(1,Math.round(cardWidth*9f/16f)));
             String pkg=recent.get(i);
-            View tile=appTile(pkg,cardWidth,cardHeight,true,true);
+            View tile=appTile(pkg,cardWidth,cardHeight,true,true,true);
             LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(cardWidth,cardHeight);
             if(i+1<plan.widths.length) cell.rightMargin=gap;
             row.addView(tile,cell);
@@ -3603,7 +3667,7 @@ public final class MainActivity extends Activity {
             navRow.add(tile);
             views.put("recent."+pkg,tile);
         }
-        recentSpringStage=new SpringStage(row,false);
+        recentSpringStage=new SpringStage(row,false,true);
         FrameLayout viewport=new FrameLayout(this);
         viewport.setClipChildren(false);
         viewport.setClipToPadding(false);
@@ -3670,7 +3734,7 @@ public final class MainActivity extends Activity {
                 groups.addView(label,heading);groups.addView(gridRows(utilities,true),new LinearLayout.LayoutParams(-1,-2));
             }
         }
-        drawerSpringStage=new SpringStage(groups,false);
+        drawerSpringStage=new SpringStage(groups,false,true);
         grid.addView(drawerSpringStage.host,new FrameLayout.LayoutParams(-1,-2));
         List<View> firstRow=!appRows.isEmpty()?appRows.get(0):appViews;
         for (int i=0;i<firstRow.size();i++) {
@@ -3688,7 +3752,7 @@ public final class MainActivity extends Activity {
     }
     private LinearLayout gridRows(List<String> packages,boolean allApps) {
         LinearLayout rows=new LinearLayout(this); rows.setOrientation(LinearLayout.VERTICAL); rows.setClipChildren(false);rows.setClipToPadding(false);rows.setPadding(0,px(16),0,px(24));
-        int width=allApps?drawerWidth():innerWidth(), count=columns();
+        int width=allApps?drawerWidth():innerWidth(), count=columns(allApps);
         int gap=px(count==8?20:count==6?28:36);
         int tileWidth=Math.max(px(140),(width-gap*(count-1))/count);
         int tileHeight=Math.round(tileWidth*9f/16f);
@@ -3769,7 +3833,8 @@ public final class MainActivity extends Activity {
                         p.setColor(rim);
                         float inset=p.getStrokeWidth()/2f;
                         r.inset(inset,inset);
-                        c.drawRoundRect(r,rad,rad,p);
+                        float innerRad=Math.max(0f,rad-inset);
+                        c.drawRoundRect(r,innerRad,innerRad,p);
                     }
                 }
             }
@@ -3817,25 +3882,35 @@ public final class MainActivity extends Activity {
         appColorCache.put(pkg,color);
         return color;
     }
-    private int glowIntensity() { return Math.max(10,Math.min(100,store.number("glow_intensity",10))); }
-    private int glowRadiusSetting() { return Math.max(20,Math.min(96,store.number("glow_radius",20))); }
+    private boolean ambientGlowEnabled() { return ambientGlowEnabled(false); }
+    private boolean ambientGlowEnabled(boolean allApps) { return store.flag(sk(allApps,"ambient_glow"),false); }
+    private int glowIntensity() { return glowIntensity(false); }
+    private int glowIntensity(boolean allApps) { return Math.max(10,Math.min(100,store.number(sk(allApps,"glow_intensity"),10))); }
+    private int glowRadiusSetting() { return glowRadiusSetting(false); }
+    private int glowRadiusSetting(boolean allApps) { return Math.max(20,Math.min(96,store.number(sk(allApps,"glow_radius"),20))); }
     private String glowRadiusName(int r) { return r<=34?"Subtle":r<=62?"Balanced":r<=80?"Wide":"Expansive"; }
     private String glowHueName(int hue) {
         int h=((hue%360)+360)%360;
         return h<18||h>=345?"Crimson":h<45?"Amber":h<75?"Gold":h<155?"Emerald":h<205?"Cyan":h<255?"Royal blue":h<305?"Violet":"Magenta";
     }
-    private String glowColorModeName() {
-        String mode=store.value("glow_color_mode","auto");
+    private String glowColorModeName() { return glowColorModeName(false); }
+    private String glowColorModeName(boolean allApps) {
+        String mode=store.value(sk(allApps,"glow_color_mode"),"auto");
         if("accent".equals(mode)) return "Theme";
         if("white".equals(mode)) return "Pure white";
-        if("custom".equals(mode)) return glowHueName(store.number("glow_custom_hue",190));
+        if("custom".equals(mode)) return glowHueName(store.number(sk(allApps,"glow_custom_hue"),190));
         return "App color";
     }
-    private String glowSummary() {
-        if(!store.flag("ambient_glow",false)) return "Off";
-        return glowColorModeName()+" · "+glowIntensity()+"%";
+    private String glowSummary() { return glowSummary(false); }
+    private String glowSummary(boolean allApps) {
+        if(!ambientGlowEnabled(allApps)) return "Off";
+        return glowColorModeName(allApps)+" · "+glowIntensity(allApps)+"%";
     }
-    private int resolveGlowColor(String pkg) {
+    private String glowOverviewSummary() {
+        return "Home: "+glowSummary(false)+" · All Apps: "+glowSummary(true);
+    }
+    private int resolveGlowColor(String pkg) { return resolveGlowColor(pkg,false); }
+    private int resolveGlowColor(String pkg,boolean allApps) {
         if(pkg!=null && !pkg.isEmpty()) {
             String over=store.value("glow_app."+pkg,"default");
             if("off".equals(over)) return 0;
@@ -3844,10 +3919,10 @@ public final class MainActivity extends Activity {
                 try { return Color.HSVToColor(new float[]{Integer.parseInt(over.substring(4)),0.88f,1f}); } catch(Exception ignored){}
             }
         }
-        String mode=store.value("glow_color_mode","auto");
+        String mode=store.value(sk(allApps,"glow_color_mode"),"auto");
         if("accent".equals(mode)) return accent();
         if("white".equals(mode)) return 0xFFFFFFFF;
-        if("custom".equals(mode)) return Color.HSVToColor(new float[]{store.number("glow_custom_hue",190),0.88f,1f});
+        if("custom".equals(mode)) return Color.HSVToColor(new float[]{store.number(sk(allApps,"glow_custom_hue"),190),0.88f,1f});
         return pkg==null||pkg.isEmpty()?0xFF00E5FF:extractAppColor(pkg);
     }
     private String appGlowOverrideName(String pkg) {
@@ -3915,34 +3990,73 @@ public final class MainActivity extends Activity {
             @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
         };
     }
-    private String focusMotionStyle() { return store.value("focus_motion_style","liquid"); }
-    private boolean instantFocus(){return "instant".equals(focusMotionStyle());}
-    private boolean springFocusActive(){String s=focusMotionStyle();return "liquid".equals(s)||"crisp".equals(s)||"magnetic".equals(s);}
-    private long focusDuration(int ms){return instantFocus()?0:Math.round(ms*100f/focusSpringSpeed());}
-    private float focusLift(){return instantFocus()?0f:"soft".equals(focusMotionStyle())?-px(8):springFocusActive()?-px(4):0f;}
-    private int motionStyleIndex(){String[] modes={"liquid","crisp","classic","soft","magnetic","instant"};for(int i=0;i<modes.length;i++)if(modes[i].equals(focusMotionStyle()))return i;return 0;}
-    private int focusSpringSpeed() { return Math.max(50,Math.min(150,store.number("focus_spring_speed",100))); }
-    private String focusGlassStyle() { return store.value("focus_glass_style","full"); }
-    private int focusZoomMode() { return Math.max(0,Math.min(2,store.number("focus_zoom_mode",1))); }
-    private float focusZoomScale(boolean allApps) {
-        if(instantFocus())return 1f;
-        int m=focusZoomMode();
-        float homeScale=m==0?1.06f:m==2?1.17f:1.12f;
-        if("soft".equals(focusMotionStyle()))homeScale=Math.min(homeScale,1.08f);
-        return allApps?Math.min(1.09f,1f+(homeScale-1f)*0.72f):homeScale;
+    private String focusMotionStyle() { return focusMotionStyle(false); }
+    private String focusMotionStyle(boolean allApps) { return store.value(sk(allApps,"focus_motion_style"),"liquid"); }
+    private boolean instantFocus(){return instantFocus(false);}
+    private boolean instantFocus(boolean allApps){return "instant".equals(focusMotionStyle(allApps));}
+    private boolean springFocusActive(){return springFocusActive(false);}
+    private boolean springFocusActive(boolean allApps){String s=focusMotionStyle(allApps);return "liquid".equals(s)||"crisp".equals(s)||"magnetic".equals(s);}
+    private long focusDuration(int ms){return focusDuration(ms,false);}
+    private long focusDuration(int ms,boolean allApps){return instantFocus(allApps)?0:Math.round(ms*100f/focusSpringSpeed(allApps));}
+    private float focusLift(){return focusLift(false);}
+    private float focusLift(boolean allApps){return instantFocus(allApps)?0f:"soft".equals(focusMotionStyle(allApps))?-px(8):springFocusActive(allApps)?-px(4):0f;}
+    private int motionStyleIndex(){return motionStyleIndex(false);}
+    private int motionStyleIndex(boolean allApps){String[] modes={"liquid","crisp","classic","soft","magnetic","instant"};String cur=focusMotionStyle(allApps);for(int i=0;i<modes.length;i++)if(modes[i].equals(cur))return i;return 0;}
+    private int focusSpringSpeed() { return focusSpringSpeed(false); }
+    private int focusSpringSpeed(boolean allApps) { return Math.max(50,Math.min(150,store.number(sk(allApps,"focus_spring_speed"),100))); }
+    private String focusGlassStyle() { return focusGlassStyle(false); }
+    private String focusGlassStyle(boolean allApps) { return store.value(sk(allApps,"focus_glass_style"),"full"); }
+    private String focusBorderFit() { return focusBorderFit(false); }
+    private String focusBorderFit(boolean allApps) { return store.value(sk(allApps,"focus_border_fit"),"spaced"); }
+    private boolean spacedFocusBorder() { return spacedFocusBorder(false); }
+    private boolean spacedFocusBorder(boolean allApps) { return !"flush".equals(focusBorderFit(allApps)); }
+    private String focusBorderFitName() { return focusBorderFitName(false); }
+    private String focusBorderFitName(boolean allApps) {
+        String f=focusBorderFit(allApps);
+        if("flush".equals(f)) return "Flush hairline";
+        if("double".equals(f)) return "Double halo";
+        if("frosted".equals(f)) return "Frosted glass";
+        if("neon".equals(f)) return "Neon aura";
+        if("corners".equals(f)) return "Corner brackets";
+        if("dashed".equals(f)) return "Precision stitch";
+        if("prism".equals(f)) return "Iridescent prism";
+        if("pill".equals(f)) return "Minimal pill";
+        return "Spaced concentric";
     }
-    private String focusZoomName() { int m=focusZoomMode(); return m==0?"Subtle (1.06x)":m==2?"Bold (1.17x)":"Balanced (1.12x)"; }
-    private String focusMotionStyleName() {
-        String s=focusMotionStyle();
+    private int focusBorderViewPadding(boolean iconShape) { return focusBorderViewPadding(iconShape,false); }
+    private int focusBorderViewPadding(boolean iconShape,boolean allApps) {
+        String f=focusBorderFit(allApps);
+        if("flush".equals(f)) return Math.max(px(7),(int)Math.ceil(px(7.5f)));
+        if("neon".equals(f) || "pill".equals(f)) return Math.max(px(14),(int)Math.ceil(px(15f)));
+        if("corners".equals(f)) return Math.max(px(13),(int)Math.ceil(px(13.5f)));
+        if("double".equals(f) || "frosted".equals(f) || "prism".equals(f)) return Math.max(px(12),(int)Math.ceil(px(12.5f)));
+        return Math.max(px(11),(int)Math.ceil(px(11.5f)));
+    }
+    private int focusZoomMode() { return focusZoomMode(false); }
+    private int focusZoomMode(boolean allApps) { return Math.max(0,Math.min(2,store.number(sk(allApps,"focus_zoom_mode"),1))); }
+    private float focusZoomScale(boolean allApps) { return focusZoomScale(allApps,allApps); }
+    private float focusZoomScale(boolean cardLayout,boolean scopeAllApps) {
+        if(instantFocus(scopeAllApps))return 1f;
+        int m=focusZoomMode(scopeAllApps);
+        float homeScale=m==0?1.06f:m==2?1.17f:1.12f;
+        if("soft".equals(focusMotionStyle(scopeAllApps)))homeScale=Math.min(homeScale,1.08f);
+        return cardLayout?Math.min(1.09f,1f+(homeScale-1f)*0.72f):homeScale;
+    }
+    private String focusZoomName() { return focusZoomName(false); }
+    private String focusZoomName(boolean allApps) { int m=focusZoomMode(allApps); return m==0?"Subtle (1.06x)":m==2?"Bold (1.17x)":"Balanced (1.12x)"; }
+    private String focusMotionStyleName() { return focusMotionStyleName(false); }
+    private String focusMotionStyleName(boolean allApps) {
+        String s=focusMotionStyle(allApps);
         return "soft".equals(s)?"Soft lift":"magnetic".equals(s)?"Magnetic":"instant".equals(s)?"Instant":"crisp".equals(s)?"Crisp glide":"classic".equals(s)?"Classic":"Liquid spring";
     }
-    private String focusGlassStyleName() {
-        String s=focusGlassStyle();
+    private String focusGlassStyleName() { return focusGlassStyleName(false); }
+    private String focusGlassStyleName(boolean allApps) {
+        String s=focusGlassStyle(allApps);
         return "rim".equals(s)?"Clean rim":"none".equals(s)?"Glow only":"Specular glass";
     }
-    private String focusMotionSummary() {
-        if(instantFocus()||"classic".equals(focusMotionStyle()))return focusMotionStyleName();
-        return focusMotionStyleName()+" · "+focusSpringSpeed()+"%";
+    private String focusMotionSummary() { return focusMotionSummary(false); }
+    private String focusMotionSummary(boolean allApps) {
+        return focusMotionStyleName(allApps)+" · "+focusBorderFitName(allApps);
     }
     private static int lerpRgb(int c1,int c2,float t) {
         float u=Math.max(0f,Math.min(1f,t));
@@ -4020,54 +4134,432 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private final class TravellingGlassView extends View {
-        private final android.graphics.Paint fill=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-        private final android.graphics.Paint spec=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+    private final class FocusBorderPainter {
+        private final android.graphics.Paint back=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.Paint rim=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
         private final android.graphics.RectF rect=new android.graphics.RectF();
-        private final boolean oval;
-        private float cornerRadius;
-        private int tintColor;
-        private int shaderH=-1;
+        private final android.graphics.RectF auxRect=new android.graphics.RectF();
+        private final android.graphics.RectF arcBox=new android.graphics.RectF();
+        private final android.graphics.Path path=new android.graphics.Path();
+        private final android.graphics.Matrix shaderMatrix=new android.graphics.Matrix();
+        private final float[] hsv=new float[3];
+        private android.graphics.Shader cachedRimShader;
+        private android.graphics.Shader cachedFrostedShader;
+        private android.graphics.Shader cachedPrismShader;
+        private android.graphics.DashPathEffect cachedDash;
+        private int lastW=-1, lastH=-1, lastPad=-1, lastTint, lastAccent;
+        private boolean lastContrast;
+        private String lastStyle="", lastFit="";
+        private float lastDashPerim=-1f;
 
-        TravellingGlassView(Context ctx,boolean isOval) {
+        FocusBorderPainter() {
+            back.setStyle(android.graphics.Paint.Style.STROKE);
+            rim.setStyle(android.graphics.Paint.Style.STROKE);
+        }
+
+        private void strokeShape(android.graphics.Canvas c,android.graphics.RectF r,float rad,boolean isCircle,android.graphics.Paint p) {
+            if(isCircle) c.drawOval(r,p);
+            else c.drawRoundRect(r,rad,rad,p);
+        }
+
+        private void configureRimPaint(android.graphics.Paint p,android.graphics.RectF r,int tintColor,boolean isMoving,boolean contrast,String style,int viewW,int viewH,int pad,String fit) {
+            if(isMoving || contrast) {
+                p.setShader(null);
+                p.setColor(accent());
+            } else if("rim".equals(style)) {
+                p.setShader(null);
+                int rimCol;
+                if(tintColor!=0) {
+                    int rr=(((tintColor>>16)&0xFF)+510)/3;
+                    int gg=(((tintColor>>8)&0xFF)+510)/3;
+                    int bb=((tintColor&0xFF)+510)/3;
+                    rimCol=0xF2000000|(Math.min(255,rr)<<16)|(Math.min(255,gg)<<8)|Math.min(255,bb);
+                } else {
+                    rimCol=0xF0FFFFFF;
+                }
+                p.setColor(rimCol);
+            } else {
+                int curAccent=accent();
+                if(cachedRimShader==null || viewW!=lastW || viewH!=lastH || pad!=lastPad || tintColor!=lastTint
+                        || curAccent!=lastAccent || contrast!=lastContrast || !style.equals(lastStyle) || !fit.equals(lastFit)) {
+                    int baseBounce=tintColor!=0?tintColor:curAccent;
+                    int bounceBright=lerpRgb(baseBounce,0xFFFFFFFF,0.35f);
+                    int midSoft=lerpRgb(baseBounce,0xFFFFFFFF,0.72f);
+                    cachedRimShader=new android.graphics.LinearGradient(
+                            r.left,r.top,r.right,r.bottom,
+                            new int[]{
+                                    0xFCFFFFFF,
+                                    (midSoft&0x00FFFFFF)|0xDE000000,
+                                    (midSoft&0x00FFFFFF)|0xB8000000,
+                                    (bounceBright&0x00FFFFFF)|0xEC000000,
+                                    0xF2FFFFFF
+                            },
+                            RIM_STOPS_5,
+                            android.graphics.Shader.TileMode.CLAMP);
+                }
+                p.setShader(cachedRimShader);
+            }
+        }
+
+        private void buildCornerBracketsPath(android.graphics.RectF r,float rad) {
+            path.reset();
+            float L=r.left, T=r.top, R=r.right, B=r.bottom;
+            float flatW=Math.max(0f,r.width()-2f*rad);
+            float flatH=Math.max(0f,r.height()-2f*rad);
+            float armX=Math.min(px(20f),flatW*0.23f);
+            float armY=Math.min(px(18f),flatH*0.23f);
+            float d=rad*2f;
+
+            // Top-left
+            path.moveTo(L,T+rad+armY);
+            if(armY>0.5f) path.lineTo(L,T+rad);
+            if(rad>0.5f) { arcBox.set(L,T,L+d,T+d); path.arcTo(arcBox,180f,90f,false); }
+            if(armX>0.5f) path.lineTo(L+rad+armX,T);
+
+            // Top-right
+            path.moveTo(R-rad-armX,T);
+            if(armX>0.5f) path.lineTo(R-rad,T);
+            if(rad>0.5f) { arcBox.set(R-d,T,R,T+d); path.arcTo(arcBox,270f,90f,false); }
+            if(armY>0.5f) path.lineTo(R,T+rad+armY);
+
+            // Bottom-right
+            path.moveTo(R,B-rad-armY);
+            if(armY>0.5f) path.lineTo(R,B-rad);
+            if(rad>0.5f) { arcBox.set(R-d,B-d,R,B); path.arcTo(arcBox,0f,90f,false); }
+            if(armX>0.5f) path.lineTo(R-rad-armX,B);
+
+            // Bottom-left
+            path.moveTo(L+rad+armX,B);
+            if(armX>0.5f) path.lineTo(L+rad,B);
+            if(rad>0.5f) { arcBox.set(L,B-d,L+d,B); path.arcTo(arcBox,90f,90f,false); }
+            if(armY>0.5f) path.lineTo(L,B-rad-armY);
+        }
+
+        void draw(android.graphics.Canvas c,int viewW,int viewH,int pad,boolean iconShape,float cardCornerRad,int tintColor,boolean isMoving) {
+            draw(c,viewW,viewH,pad,iconShape,cardCornerRad,tintColor,isMoving,false);
+        }
+
+        void draw(android.graphics.Canvas c,int viewW,int viewH,int pad,boolean iconShape,float cardCornerRad,int tintColor,boolean isMoving,boolean scopeAllApps) {
+            String style=focusGlassStyle(scopeAllApps);
+            if(!isMoving && "none".equals(style)) return;
+            if(viewW<=0 || viewH<=0) return;
+            float iconW=viewW-pad*2f;
+            float iconH=viewH-pad*2f;
+            if(iconW<=0f || iconH<=0f) return;
+
+            boolean contrast=store.flag("contrast");
+            String fit=isMoving?"spaced":focusBorderFit(scopeAllApps);
+            float iconRad=iconShape?iconShapeRadius(iconW,iconH,scopeAllApps):cardCornerRad;
+            int curAccent=accent();
+            boolean cacheDirty=(viewW!=lastW || viewH!=lastH || pad!=lastPad || tintColor!=lastTint
+                    || curAccent!=lastAccent || contrast!=lastContrast || !style.equals(lastStyle) || !fit.equals(lastFit));
+
+            back.setPathEffect(null);
+            rim.setPathEffect(null);
+            back.setStrokeCap(android.graphics.Paint.Cap.BUTT);
+            back.setStrokeJoin(android.graphics.Paint.Join.MITER);
+            rim.setStrokeCap(android.graphics.Paint.Cap.BUTT);
+            rim.setStrokeJoin(android.graphics.Paint.Join.MITER);
+            back.setStyle(android.graphics.Paint.Style.STROKE);
+            rim.setStyle(android.graphics.Paint.Style.STROKE);
+            back.setShader(null);
+            rim.setShader(null);
+
+            if("pill".equals(fit)) {
+                float pillW=Math.min(px(64f),Math.max(px(28f),iconW*0.36f));
+                float pillH=Math.max(3.5f,px(contrast?5f:4.4f));
+                float cx=viewW/2f;
+                float cy=viewH-pad+px(7.5f);
+                float halfW=pillW/2f, halfH=pillH/2f;
+                float darkPad=Math.max(1.2f,px(1.5f));
+                back.setStyle(android.graphics.Paint.Style.FILL);
+                back.setColor(0x78000000);
+                auxRect.set(cx-halfW-darkPad,cy-halfH-darkPad,cx+halfW+darkPad,cy+halfH+darkPad);
+                c.drawRoundRect(auxRect,halfH+darkPad,halfH+darkPad,back);
+
+                rim.setStyle(android.graphics.Paint.Style.FILL);
+                rect.set(cx-halfW,cy-halfH,cx+halfW,cy+halfH);
+                configureRimPaint(rim,rect,tintColor,false,contrast,style,viewW,viewH,pad,fit);
+                c.drawRoundRect(rect,halfH,halfH,rim);
+                rim.setShader(null);
+            } else if("double".equals(fit)) {
+                // Inner tight contour right around icon edge
+                float innerW=Math.max(1.2f,px(1.35f));
+                float innerOutset=px(0.8f);
+                float innerInset=pad-innerOutset;
+                auxRect.set(innerInset,innerInset,viewW-innerInset,viewH-innerInset);
+                float innerMaxR=Math.min(auxRect.width(),auxRect.height())/2f;
+                float innerRad=Math.min(innerMaxR,Math.max(0f,iconRad+innerOutset));
+                boolean innerCircle=innerRad>=innerMaxR-0.5f;
+
+                back.setStrokeWidth(innerW+px(1.8f));
+                back.setColor(0x64000000);
+                strokeShape(c,auxRect,innerRad,innerCircle,back);
+                rim.setStrokeWidth(innerW);
+                rim.setColor(contrast?curAccent:0xCCFFFFFF);
+                strokeShape(c,auxRect,innerRad,innerCircle,rim);
+
+                // Outer spaced halo ring
+                float outerW=Math.max(1.8f,px(contrast?2.8f:2.2f));
+                float outerGap=iconShape?px(5.5f):px(4.5f);
+                float outerOutset=outerGap+outerW/2f;
+                float outerInset=pad-outerOutset;
+                rect.set(outerInset,outerInset,viewW-outerInset,viewH-outerInset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+outerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                back.setStrokeWidth(outerW+px(2.0f));
+                back.setColor(0x5A000000);
+                strokeShape(c,rect,rad,isCircle,back);
+                rim.setStrokeWidth(outerW);
+                configureRimPaint(rim,rect,tintColor,false,contrast,style,viewW,viewH,pad,fit);
+                strokeShape(c,rect,rad,isCircle,rim);
+                rim.setShader(null);
+            } else if("frosted".equals(fit)) {
+                float bandW=iconShape?px(6.5f):px(5.5f);
+                float bandStart=px(0.6f);
+                float bandCenter=bandStart+bandW/2f;
+                float bandInset=pad-bandCenter;
+                rect.set(bandInset,bandInset,viewW-bandInset,viewH-bandInset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+bandCenter));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                // Soft dark outer contrast shadow beneath translucent glass mat
+                back.setStrokeWidth(bandW+px(2.4f));
+                back.setColor(0x4A000000);
+                strokeShape(c,rect,rad,isCircle,back);
+
+                // Translucent liquid glass mat band
+                if(cachedFrostedShader==null || cacheDirty) {
+                    int baseTint=tintColor!=0?tintColor:curAccent;
+                    int softTint=lerpRgb(baseTint,0xFFFFFFFF,0.62f);
+                    cachedFrostedShader=new android.graphics.LinearGradient(
+                            rect.left,rect.top,rect.right,rect.bottom,
+                            new int[]{0x74FFFFFF,(softTint&0x00FFFFFF)|0x48000000,(softTint&0x00FFFFFF)|0x5E000000},
+                            new float[]{0f,0.52f,1f},
+                            android.graphics.Shader.TileMode.CLAMP);
+                }
+                rim.setStrokeWidth(bandW);
+                rim.setShader(cachedFrostedShader);
+                strokeShape(c,rect,rad,isCircle,rim);
+                rim.setShader(null);
+
+                // Delicate inner glass lip
+                float innerInset=pad-bandStart;
+                auxRect.set(innerInset,innerInset,viewW-innerInset,viewH-innerInset);
+                float iMaxR=Math.min(auxRect.width(),auxRect.height())/2f;
+                float iRad=Math.min(iMaxR,Math.max(0f,iconRad+bandStart));
+                rim.setStrokeWidth(Math.max(1f,px(1.0f)));
+                rim.setColor(0x5AFFFFFF);
+                strokeShape(c,auxRect,iRad,iRad>=iMaxR-0.5f,rim);
+
+                // Crisp outer specular rim
+                float outerEdge=bandStart+bandW;
+                float outerInset=pad-outerEdge;
+                auxRect.set(outerInset,outerInset,viewW-outerInset,viewH-outerInset);
+                float oMaxR=Math.min(auxRect.width(),auxRect.height())/2f;
+                float oRad=Math.min(oMaxR,Math.max(0f,iconRad+outerEdge));
+                rim.setStrokeWidth(Math.max(1.4f,px(contrast?2.6f:1.6f)));
+                configureRimPaint(rim,auxRect,tintColor,false,contrast,style,viewW,viewH,pad,fit);
+                strokeShape(c,auxRect,oRad,oRad>=oMaxR-0.5f,rim);
+                rim.setShader(null);
+            } else if("neon".equals(fit)) {
+                int rawCol=contrast?curAccent:(tintColor!=0?tintColor:curAccent);
+                Color.colorToHSV(rawCol,hsv);
+                boolean achromatic=hsv[1]<0.10f;
+                hsv[1]=achromatic?0f:Math.min(1f,Math.max(0.84f,hsv[1]*1.25f));
+                hsv[2]=1f;
+                int vivid=Color.HSVToColor(hsv);
+                int vividRgb=vivid&0x00FFFFFF;
+
+                float gap=iconShape?px(3.8f):px(3.0f);
+                float centerOutset=gap+px(1.6f);
+                float inset=pad-centerOutset;
+                rect.set(inset,inset,viewW-inset,viewH-inset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+centerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                if(achromatic) {
+                    back.setStrokeWidth(px(5.2f));
+                    back.setColor(0x48000000);
+                    strokeShape(c,rect,rad,isCircle,back);
+                }
+                // Multi-pass hardware-safe neon bloom
+                rim.setStrokeWidth(px(11.5f));
+                rim.setColor(0x2A000000|vividRgb);
+                strokeShape(c,rect,rad,isCircle,rim);
+
+                rim.setStrokeWidth(px(7.0f));
+                rim.setColor(0x5C000000|vividRgb);
+                strokeShape(c,rect,rad,isCircle,rim);
+
+                rim.setStrokeWidth(px(3.8f));
+                rim.setColor(0xCC000000|vividRgb);
+                strokeShape(c,rect,rad,isCircle,rim);
+
+                int coreCol=lerpRgb(vivid,0xFFFFFFFF,0.78f);
+                rim.setStrokeWidth(Math.max(1.4f,px(1.7f)));
+                rim.setColor(0xFA000000|(coreCol&0x00FFFFFF));
+                strokeShape(c,rect,rad,isCircle,rim);
+            } else if("corners".equals(fit)) {
+                float rimW=Math.max(2.6f,px(contrast?3.6f:3.1f));
+                float gap=iconShape?px(5.0f):px(4.0f);
+                float centerOutset=gap+rimW/2f;
+                float inset=pad-centerOutset;
+                rect.set(inset,inset,viewW-inset,viewH-inset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+centerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                back.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                back.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                rim.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                rim.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+
+                back.setStrokeWidth(rimW+Math.max(2.2f,px(2.4f)));
+                back.setColor(0x6E000000);
+                rim.setStrokeWidth(rimW);
+                configureRimPaint(rim,rect,tintColor,false,contrast,style,viewW,viewH,pad,fit);
+
+                if(isCircle) {
+                    float[] starts={22f,112f,202f,292f};
+                    for(float s:starts) c.drawArc(rect,s,46f,false,back);
+                    for(float s:starts) c.drawArc(rect,s,46f,false,rim);
+                } else {
+                    buildCornerBracketsPath(rect,rad);
+                    c.drawPath(path,back);
+                    c.drawPath(path,rim);
+                }
+                rim.setShader(null);
+            } else if("dashed".equals(fit)) {
+                float rimW=Math.max(2f,px(contrast?3.2f:2.6f));
+                float gap=iconShape?px(4.5f):px(3.5f);
+                float centerOutset=gap+rimW/2f;
+                float inset=pad-centerOutset;
+                rect.set(inset,inset,viewW-inset,viewH-inset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+centerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                float perim=(float)(isCircle
+                        ?(Math.PI*(rect.width()+rect.height())/2.0)
+                        :(2.0*(rect.width()-2f*rad)+2.0*(rect.height()-2f*rad)+2.0*Math.PI*rad));
+                if(cachedDash==null || Math.abs(perim-lastDashPerim)>1f) {
+                    lastDashPerim=perim;
+                    int count=Math.max(12,((int)Math.round(perim/Math.max(10f,px(18f)))/4)*4);
+                    if(count<12) count=12;
+                    float seg=perim/count;
+                    float on=seg*0.54f;
+                    float off=Math.max(2f,seg-on);
+                    cachedDash=new android.graphics.DashPathEffect(new float[]{on,off},on*0.5f);
+                }
+                back.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                rim.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                back.setPathEffect(cachedDash);
+                rim.setPathEffect(cachedDash);
+
+                back.setStrokeWidth(rimW+Math.max(2f,px(2.2f)));
+                back.setColor(0x68000000);
+                strokeShape(c,rect,rad,isCircle,back);
+
+                rim.setStrokeWidth(rimW);
+                configureRimPaint(rim,rect,tintColor,false,contrast,style,viewW,viewH,pad,fit);
+                strokeShape(c,rect,rad,isCircle,rim);
+                rim.setShader(null);
+                back.setPathEffect(null);
+                rim.setPathEffect(null);
+            } else if("prism".equals(fit)) {
+                float rimW=Math.max(2.4f,px(contrast?3.4f:3.0f));
+                float gap=iconShape?px(4.5f):px(3.5f);
+                float centerOutset=gap+rimW/2f;
+                float inset=pad-centerOutset;
+                rect.set(inset,inset,viewW-inset,viewH-inset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+centerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                back.setStrokeWidth(rimW+Math.max(2.2f,px(2.4f)));
+                back.setColor(0x6E000000);
+                strokeShape(c,rect,rad,isCircle,back);
+
+                rim.setStrokeWidth(rimW);
+                if(contrast) {
+                    rim.setColor(curAccent);
+                } else {
+                    if(cachedPrismShader==null || cacheDirty) {
+                        android.graphics.SweepGradient sg=new android.graphics.SweepGradient(
+                                rect.centerX(),rect.centerY(),
+                                new int[]{0xFF9BE7FF,0xFFC5B4FF,0xFFFFB0D8,0xFFFFD89B,0xFFA4F5D8,0xFF9BE7FF},
+                                null);
+                        shaderMatrix.reset();
+                        shaderMatrix.setRotate(-45f,rect.centerX(),rect.centerY());
+                        sg.setLocalMatrix(shaderMatrix);
+                        cachedPrismShader=sg;
+                    }
+                    rim.setShader(cachedPrismShader);
+                }
+                strokeShape(c,rect,rad,isCircle,rim);
+                rim.setShader(null);
+            } else {
+                // Default "spaced" concentric or "flush" hairline (and arrange/move mode)
+                boolean spaced=!"flush".equals(fit);
+                float rimW=isMoving?Math.max(4f,px(4.2f)):Math.max(2f,px(contrast?3.2f:2.6f));
+                float gap=spaced?(iconShape?px(4.5f):px(3.5f)):0f;
+                float centerOutset=spaced?(gap+rimW/2f):(rimW*0.4f);
+                float inset=pad-centerOutset;
+                rect.set(inset,inset,viewW-inset,viewH-inset);
+                float maxRad=Math.min(rect.width(),rect.height())/2f;
+                float rad=Math.min(maxRad,Math.max(0f,iconRad+centerOutset));
+                boolean isCircle=rad>=maxRad-0.5f;
+
+                float backExtra=spaced?Math.max(2f,px(2.2f)):Math.max(2.2f,px(2.6f));
+                back.setStrokeWidth(rimW+backExtra);
+                back.setColor(spaced?0x62000000:0x86000000);
+                strokeShape(c,rect,rad,isCircle,back);
+
+                rim.setStrokeWidth(rimW);
+                configureRimPaint(rim,rect,tintColor,isMoving,contrast,style,viewW,viewH,pad,fit);
+                strokeShape(c,rect,rad,isCircle,rim);
+                rim.setShader(null);
+            }
+
+            if(cacheDirty) {
+                lastW=viewW; lastH=viewH; lastPad=pad; lastTint=tintColor;
+                lastAccent=curAccent; lastContrast=contrast; lastStyle=style; lastFit=fit;
+            }
+        }
+    }
+
+    private final class TravellingGlassView extends View {
+        private final FocusBorderPainter painter=new FocusBorderPainter();
+        private final boolean oval;
+        private final boolean scopeAllApps;
+        private float cardCornerRadius;
+        private int padPx;
+        private int tintColor;
+
+        TravellingGlassView(Context ctx,boolean isOval,boolean allApps) {
             super(ctx);
             this.oval=isOval;
-            this.cornerRadius=px(24);
-            rim.setStyle(android.graphics.Paint.Style.STROKE);
+            this.scopeAllApps=allApps;
+            this.cardCornerRadius=px(24);
+            this.padPx=px(6);
             setClickable(false); setFocusable(false);
             setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
             setLayerType(View.LAYER_TYPE_HARDWARE,null);
         }
-        void setTintAndCorner(int color,float cornerPx) {
-            if(this.tintColor==color && Math.abs(this.cornerRadius-cornerPx)<0.5f) return;
+        void configure(int color,int pad,float cardCornerPx) {
+            if(this.tintColor==color && this.padPx==pad && Math.abs(this.cardCornerRadius-cardCornerPx)<0.5f) return;
             this.tintColor=color;
-            this.cornerRadius=cornerPx;
+            this.padPx=pad;
+            this.cardCornerRadius=cardCornerPx;
             invalidate();
         }
         @Override protected void onDraw(android.graphics.Canvas c) {
-            String style=focusGlassStyle();
-            if("none".equals(style)) return;
-            int w=getWidth(), h=getHeight();
-            if(w<=0||h<=0) return;
-            float pad=px(3);
-            rect.set(pad,pad,w-pad,h-pad);
-            float rad=oval?Math.min(rect.width(),rect.height())/2f:cornerRadius;
-            // Draw only the optical focus rim above the tile; never paint a white wash over icon/card artwork.
-            rim.setStrokeWidth(Math.max(2f,px(store.flag("contrast")?3f:2.35f)));
-            int rimCol;
-            if(store.flag("contrast")) {
-                rimCol=accent();
-            } else if(tintColor!=0) {
-                int r=(((tintColor>>16)&0xFF)+510)/3;
-                int g=(((tintColor>>8)&0xFF)+510)/3;
-                int b=((tintColor&0xFF)+510)/3;
-                rimCol=0xEC000000|(Math.min(255,r)<<16)|(Math.min(255,g)<<8)|Math.min(255,b);
-            } else {
-                rimCol=0xE8FFFFFF;
-            }
-            rim.setColor(rimCol);
-            c.drawRoundRect(rect,rad,rad,rim);
+            painter.draw(c,getWidth(),getHeight(),padPx,oval,cardCornerRadius,tintColor,false,scopeAllApps);
         }
     }
 
@@ -4077,21 +4569,26 @@ public final class MainActivity extends Activity {
         final DynamicGlowView glowView;
         final TravellingGlassView glassView;
         final boolean oval;
+        final boolean scopeAllApps;
         View activeSlot;
         float cx, cy, vx, vy, targetX, targetY;
         int startColor, targetColor, currentColor;
         float colorT=1f;
-        int glowW, glowH, glassW, glassH;
-        float zoomedR=1f;
+        int glowW, glowH, glassW, glassH, glassPad;
+        float zoomedR=1f, glassCardCorner;
         boolean shown, running;
         long lastFrameNanos;
         int overrideSpeedPct=-1;
 
         SpringStage(View content,boolean isOval) {
+            this(content,isOval,false);
+        }
+        SpringStage(View content,boolean isOval,boolean allApps) {
             this.contentChild=content;
             this.oval=isOval;
+            this.scopeAllApps=allApps;
             this.glowView=new DynamicGlowView(MainActivity.this,isOval);
-            this.glassView=new TravellingGlassView(MainActivity.this,isOval);
+            this.glassView=new TravellingGlassView(MainActivity.this,isOval,allApps);
             this.glowView.setAlpha(0f);
             this.glassView.setAlpha(0f);
             this.glassView.setElevation(px(24));
@@ -4121,7 +4618,7 @@ public final class MainActivity extends Activity {
 
         void onTileFocused(View tile,View iconSlot,int tileW,int tileH,int glowCol) {
             activeSlot=iconSlot;
-            if(!springFocusActive()) { hideImmediate(); return; }
+            if(!springFocusActive(scopeAllApps)) { hideImmediate(); return; }
             if(iconSlot.getWidth()<=0 || host.getWidth()<=0) {
                 iconSlot.post(()->{ if(!destroyed && tile.isFocused() && activeSlot==iconSlot) commitTarget(iconSlot,tileW,tileH,glowCol); });
             } else {
@@ -4138,18 +4635,20 @@ public final class MainActivity extends Activity {
                 ViewParent vp=cur.getParent();
                 cur=(vp instanceof View)?(View)vp:null;
             }
-            float zoom=focusZoomScale(!oval);
-            float liftY=focusLift();
+            float zoom=focusZoomScale(!oval,scopeAllApps);
+            float liftY=focusLift(scopeAllApps);
             float tx=lx+tileW/2f;
             float ty=ly+tileH/2f+liftY;
 
             int zw=Math.round(tileW*zoom), zh=Math.round(tileH*zoom);
-            int pad=px(3);
+            int pad=focusBorderViewPadding(oval,scopeAllApps);
             int newGlassW=zw+pad*2, newGlassH=zh+pad*2;
-            int rawRad=glowRadiusSetting();
+            int rawRad=glowRadiusSetting(scopeAllApps);
             int spread=px(!oval?Math.round(rawRad*0.68f):rawRad);
             int newGlowW=Math.round(zw+spread*2.3f), newGlowH=Math.round(zh+spread*2.3f);
             zoomedR=Math.min(zw,zh)/2f;
+            glassPad=pad;
+            glassCardCorner=px(22)*zoom;
 
             if(newGlassW!=glassW || newGlassH!=glassH || newGlowW!=glowW || newGlowH!=glowH) {
                 glassW=newGlassW; glassH=newGlassH;
@@ -4157,8 +4656,7 @@ public final class MainActivity extends Activity {
                 glassView.setLayoutParams(new FrameLayout.LayoutParams(glassW,glassH));
                 glowView.setLayoutParams(new FrameLayout.LayoutParams(glowW,glowH));
             }
-            float cornerPx=oval?zoomedR:(px(22)*zoom);
-            boolean glowEnabled=store.flag("ambient_glow",false) && !backgroundGlow() && glowCol!=0;
+            boolean glowEnabled=ambientGlowEnabled(scopeAllApps) && !backgroundGlow() && glowCol!=0;
 
             targetX=tx; targetY=ty;
             if(!shown || glassView.getAlpha()<0.08f) {
@@ -4166,12 +4664,12 @@ public final class MainActivity extends Activity {
                 cx=tx; cy=ty; vx=0f; vy=0f;
                 currentColor=targetColor=startColor=glowCol;
                 colorT=1f;
-                glowView.configure(glowCol,zoomedR,glowIntensity());
-                glassView.setTintAndCorner(glowCol,cornerPx);
+                glowView.configure(glowCol,zoomedR,glowIntensity(scopeAllApps));
+                glassView.configure(glowCol,glassPad,glassCardCorner);
                 applyTranslations();
                 glassView.animate().cancel();
                 glassView.setScaleX(0.92f); glassView.setScaleY(0.92f);
-                glassView.animate().alpha("none".equals(focusGlassStyle())?0f:1f).scaleX(1f).scaleY(1f).setDuration(175).start();
+                glassView.animate().alpha("none".equals(focusGlassStyle(scopeAllApps))?0f:1f).scaleX(1f).scaleY(1f).setDuration(175).start();
                 glowView.animate().cancel();
                 if(glowEnabled) {
                     glowView.setScaleX(0.90f); glowView.setScaleY(0.90f);
@@ -4183,27 +4681,30 @@ public final class MainActivity extends Activity {
             } else {
                 glassView.animate().cancel();
                 glassView.setScaleX(1f); glassView.setScaleY(1f);
-                glassView.setAlpha("none".equals(focusGlassStyle())?0f:1f);
+                glassView.setAlpha("none".equals(focusGlassStyle(scopeAllApps))?0f:1f);
                 glowView.animate().cancel();
                 glowView.setScaleX(1f); glowView.setScaleY(1f);
                 if(glowEnabled) {
                     if(glowView.getAlpha()<0.96f) glowView.animate().alpha(1f).setDuration(150).start();
                     else glowView.setAlpha(1f);
+                } else {
+                    glowView.animate().alpha(0f).setDuration(140).start();
+                }
+                if(glowCol!=0) {
                     startColor=(currentColor!=0)?currentColor:glowCol;
                     targetColor=glowCol;
                     if(startColor==targetColor) {
                         currentColor=glowCol; colorT=1f;
-                        glowView.configure(glowCol,zoomedR,glowIntensity());
-                        glassView.setTintAndCorner(glowCol,cornerPx);
+                        if(glowEnabled) glowView.configure(glowCol,zoomedR,glowIntensity(scopeAllApps));
+                        glassView.configure(glowCol,glassPad,glassCardCorner);
                     } else {
                         colorT=0f;
                     }
                 } else {
-                    glowView.animate().alpha(0f).setDuration(140).start();
-                    targetColor=0; colorT=1f;
-                    glassView.setTintAndCorner(0,cornerPx);
+                    targetColor=0; currentColor=0; colorT=1f;
+                    glassView.configure(0,glassPad,glassCardCorner);
                 }
-                if(store.flag("focus_kinetic_momentum", true)) {
+                if(store.flag(sk(scopeAllApps,"focus_kinetic_momentum"), true)) {
                     float dist = tx - cx;
                     if(Math.abs(dist) > 1f) {
                         vx += Math.signum(dist) * Math.min(600f, Math.abs(dist) * 1.8f);
@@ -4237,7 +4738,7 @@ public final class MainActivity extends Activity {
             glowView.setTranslationY(cy-glowH/2f);
             glassView.setTranslationX(cx-glassW/2f);
             glassView.setTranslationY(cy-glassH/2f);
-            if("magnetic".equals(focusMotionStyle())){
+            if("magnetic".equals(focusMotionStyle(scopeAllApps))){
                 float stretch=Math.min(.16f,Math.abs(targetX-cx)/Math.max(1,glassW)*.14f);
                 glassView.setScaleX(1f+stretch);glassView.setScaleY(1f-stretch*.3f);
             }
@@ -4263,12 +4764,13 @@ public final class MainActivity extends Activity {
             float dt=lastFrameNanos==0L?0.016f:Math.min(0.034f,Math.max(0.001f,(frameTimeNanos-lastFrameNanos)*1e-9f));
             lastFrameNanos=frameTimeNanos;
 
-            boolean crisp="crisp".equals(focusMotionStyle());
-            boolean kinetic=store.flag("focus_kinetic_momentum", true);
-            int speedPct=overrideSpeedPct>0?overrideSpeedPct:focusSpringSpeed();
+            String motion=focusMotionStyle(scopeAllApps);
+            boolean crisp="crisp".equals(motion);
+            boolean kinetic=store.flag(sk(scopeAllApps,"focus_kinetic_momentum"), true);
+            int speedPct=overrideSpeedPct>0?overrideSpeedPct:focusSpringSpeed(scopeAllApps);
             float speedFactor=(float)Math.pow(speedPct/100.0,1.45);
-            float stiffness=("magnetic".equals(focusMotionStyle())?420f:crisp?490f:kinetic?310f:340f)*speedFactor;
-            float zeta="magnetic".equals(focusMotionStyle())?.88f:crisp?1.0f:kinetic?.70f:.76f;
+            float stiffness=("magnetic".equals(motion)?420f:crisp?490f:kinetic?310f:340f)*speedFactor;
+            float zeta="magnetic".equals(motion)?.88f:crisp?1.0f:kinetic?.70f:.76f;
             float damping=2f*zeta*(float)Math.sqrt(stiffness);
 
             int steps=Math.max(1,(int)Math.ceil(dt/0.008f));
@@ -4285,9 +4787,10 @@ public final class MainActivity extends Activity {
             if(colorT<1f && targetColor!=0) {
                 colorT=Math.min(1f,colorT+dt/0.18f);
                 currentColor=lerpRgb(startColor,targetColor,colorT);
-                glowView.configure(currentColor,zoomedR,glowIntensity());
-                float zoom=focusZoomScale(!oval);
-                glassView.setTintAndCorner(currentColor,oval?zoomedR:(px(22)*zoom));
+                if(ambientGlowEnabled(scopeAllApps) && !backgroundGlow()) {
+                    glowView.configure(currentColor,zoomedR,glowIntensity(scopeAllApps));
+                }
+                glassView.configure(currentColor,glassPad,glassCardCorner);
             }
 
             boolean posSettled=Math.abs(cx-targetX)<0.35f && Math.abs(cy-targetY)<0.35f
@@ -4303,26 +4806,29 @@ public final class MainActivity extends Activity {
     }
 
     private View appTile(String pkg,int width,int height,boolean allApps) {
-        return appTile(pkg,width,height,allApps,false);
+        return appTile(pkg,width,height,allApps,false,allApps);
     }
     private View appTile(String pkg,int width,int height,boolean allApps,boolean recent) {
+        return appTile(pkg,width,height,allApps,recent,allApps);
+    }
+    private View appTile(String pkg,int width,int height,boolean allApps,boolean recent,boolean scopeAllApps) {
         LinearLayout tile=new LinearLayout(this); tile.setOrientation(LinearLayout.VERTICAL);
         tile.setSoundEffectsEnabled(!muteSystem());
         tile.setId(View.generateViewId()); tile.setTag(pkg); tile.setFocusable(true); tile.setClickable(true);
         tile.setFocusableInTouchMode(true);
         tile.setClipChildren(false);tile.setClipToPadding(false);
         final int appColor=extractAppColor(pkg);
-        final int glowColor=resolveGlowColor(pkg);
+        final int glowColor=resolveGlowColor(pkg,scopeAllApps);
         final int surfaceTint=glowColor!=0?glowColor:appColor;
 
         FrameLayout iconSlot=new FrameLayout(this);
         iconSlot.setClipChildren(false);iconSlot.setClipToPadding(false);
 
-        int rawRad=glowRadiusSetting();
+        int rawRad=glowRadiusSetting(scopeAllApps);
         int spread=px(allApps?Math.round(rawRad*0.68f):rawRad);
         float baseR=Math.min(width,height)/2f;
         View glow=new View(this);
-        glow.setBackground(iconGlowDrawable(glowColor,!allApps,baseR,spread,glowIntensity()));
+        glow.setBackground(iconGlowDrawable(glowColor,!allApps,baseR,spread,glowIntensity(scopeAllApps)));
         glow.setAlpha(0f);
         glow.setVisibility(View.INVISIBLE);
         FrameLayout.LayoutParams glowLp=new FrameLayout.LayoutParams(width+spread*2,height+spread*2);
@@ -4332,50 +4838,30 @@ public final class MainActivity extends Activity {
         String artwork=store.value("art."+pkg,"");
         AppCatalog.Artwork appArt=catalog.artwork(pkg,recent?false:allApps?store.flag("icon."+pkg):!store.flag("home_banner."+pkg));
         final boolean bannerStyle=!artwork.isEmpty()||appArt.banner;
-        final boolean useLiveBevel=!allApps&&artwork.isEmpty()&&IconStylingEngine.usesGlassPlate(iconConfig());
+        final boolean useLiveBevel=!allApps&&artwork.isEmpty()&&IconStylingEngine.usesGlassPlate(iconConfig(scopeAllApps));
 
         FrameLayout picture=new FrameLayout(this) {
-            private final android.graphics.Paint halo=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
-            private final Drawable liveBevel=useLiveBevel?iconBevelRefractionDrawable(this):null;
+            private final Drawable liveBevel=useLiveBevel?iconBevelRefractionDrawable(this,scopeAllApps):null;
             @Override protected void dispatchDraw(android.graphics.Canvas canvas) {
                 if(liveBevel!=null) {
                     liveBevel.setBounds(0,0,getWidth(),getHeight());
                     liveBevel.draw(canvas);
                 }
                 super.dispatchDraw(canvas);
-                if(!moving.isEmpty() && moving.equals(pkg)) {
-                    float rad=!allApps?iconShapeRadius(getWidth(),getHeight()):px(22);
-                    halo.setStyle(android.graphics.Paint.Style.STROKE);
-                    halo.setStrokeWidth(Math.max(4f,px(4.5f)));
-                    halo.setColor(accent());
-                    float inset=halo.getStrokeWidth()/2f;
-                    android.graphics.RectF rect=new android.graphics.RectF(inset,inset,getWidth()-inset,getHeight()-inset);
-                    canvas.drawRoundRect(rect,rad,rad,halo);
-                } else if(tile.isFocused() && !springFocusActive()) {
-                    float rad=!allApps?iconShapeRadius(getWidth(),getHeight()):px(22);
-                    halo.setStyle(android.graphics.Paint.Style.STROKE);
-                    halo.setStrokeWidth(Math.max(2f,px(2.4f)));
-                    halo.setColor(store.flag("contrast")?accent():0xE8FFFFFF);
-                    float inset=halo.getStrokeWidth()/2f;
-                    android.graphics.RectF rect=new android.graphics.RectF(inset,inset,getWidth()-inset,getHeight()-inset);
-                    canvas.drawRoundRect(rect,rad,rad,halo);
-                }
             }
         };
         if(useLiveBevel || allApps) iconGlassViews.add(picture);
+        picture.setTag("tile_picture");
         picture.setClipToOutline(true);
         picture.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override public void getOutline(View view,android.graphics.Outline outline) {
-                if(!allApps) {
-                    float rad=iconShapeRadius(view.getWidth(),view.getHeight());
-                    if(rad>=Math.min(view.getWidth(),view.getHeight())/2f-1f) outline.setOval(0,0,view.getWidth(),view.getHeight());
-                    else outline.setRoundRect(0,0,view.getWidth(),view.getHeight(),Math.round(rad));
-                } else outline.setRoundRect(0,0,view.getWidth(),view.getHeight(),px(22));
+                if(!allApps) applyIconShapeOutline(view,outline,scopeAllApps);
+                else outline.setRoundRect(0,0,view.getWidth(),view.getHeight(),px(22));
             }
         });
-        final boolean useInnerIconBevel=allApps && !bannerStyle && IconStylingEngine.usesGlassPlate(iconConfig());
+        final boolean useInnerIconBevel=allApps && !bannerStyle && IconStylingEngine.usesGlassPlate(iconConfig(scopeAllApps));
         ImageView image=new ImageView(this) {
-            private final Drawable innerBevel=useInnerIconBevel?iconBevelRefractionDrawable(this):null;
+            private final Drawable innerBevel=useInnerIconBevel?iconBevelRefractionDrawable(this,scopeAllApps):null;
             @Override protected void onDraw(android.graphics.Canvas canvas) {
                 if(innerBevel!=null) {
                     innerBevel.setBounds(0,0,getWidth(),getHeight());
@@ -4390,7 +4876,7 @@ public final class MainActivity extends Activity {
         if(!allApps) {
             image.setScaleType(ImageView.ScaleType.CENTER_CROP);
             if(artwork.isEmpty()) {
-                image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,width,height));
+                image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,width,height,scopeAllApps));
             } else images.show(image,artwork,width,height);
             picture.addView(image,new FrameLayout.LayoutParams(-1,-1));
         } else if(bannerStyle) {
@@ -4400,12 +4886,12 @@ public final class MainActivity extends Activity {
         } else if(recent) {
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);
             int baseRecentIcon=Math.max(1,Math.min(Math.round(width*0.36f),Math.round(height*0.65f)));
-            int iconSize=Math.max(1,Math.min(Math.round(height*0.86f),Math.round(baseRecentIcon*iconSizeScale())));
+            int iconSize=Math.max(1,Math.min(Math.round(height*0.86f),Math.round(baseRecentIcon*iconSizeScale(scopeAllApps))));
             if(appArt.drawable!=null) {
-                if("original".equals(store.value("icon_style","brand")) && !IconStylingEngine.usesGlassPlate(iconConfig())) {
+                if("original".equals(store.value(sk(scopeAllApps,"icon_style"),"brand")) && !IconStylingEngine.usesGlassPlate(iconConfig(scopeAllApps))) {
                     image.setImageDrawable(appArt.drawable);
                 } else {
-                    image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,iconSize,iconSize));
+                    image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,iconSize,iconSize,scopeAllApps));
                 }
             }
             picture.addView(image,new FrameLayout.LayoutParams(iconSize,iconSize,Gravity.CENTER));
@@ -4413,12 +4899,12 @@ public final class MainActivity extends Activity {
             LinearLayout plain=new LinearLayout(this);plain.setOrientation(LinearLayout.VERTICAL);plain.setGravity(Gravity.CENTER);
             int maxAllowedIcon=Math.max(px(32),height-px(54));
             int baseAllAppsIcon=allApps?Math.min(px(96),Math.round(height*0.48f)):px(64);
-            int iconSize=Math.max(1,Math.min(maxAllowedIcon,Math.round(baseAllAppsIcon*iconSizeScale())));
+            int iconSize=Math.max(1,Math.min(maxAllowedIcon,Math.round(baseAllAppsIcon*iconSizeScale(scopeAllApps))));
             if(appArt.drawable!=null) {
-                if("original".equals(store.value("icon_style","brand")) && !IconStylingEngine.usesGlassPlate(iconConfig())) {
+                if("original".equals(store.value(sk(scopeAllApps,"icon_style"),"brand")) && !IconStylingEngine.usesGlassPlate(iconConfig(scopeAllApps))) {
                     image.setImageDrawable(fitDrawable(appArt.drawable,iconSize,iconSize));
                 } else {
-                    image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,iconSize,iconSize));
+                    image.setImageDrawable(styledIconDrawable(pkg,appArt.drawable,iconSize,iconSize,scopeAllApps));
                 }
             }
             image.setScaleType(ImageView.ScaleType.FIT_CENTER);plain.addView(image,new LinearLayout.LayoutParams(iconSize,iconSize));
@@ -4438,15 +4924,35 @@ public final class MainActivity extends Activity {
             lbp.topMargin = px(8); lbp.rightMargin = px(8);
             picture.addView(lockBadge, lbp);
         }
+        final boolean isMovingPkg=!moving.isEmpty() && moving.equals(pkg);
+        final int staticRingPad=focusBorderViewPadding(!allApps,scopeAllApps)+(isMovingPkg?px(2):0);
+        View focusRing=new View(this) {
+            private FocusBorderPainter painter;
+            @Override protected void onDraw(android.graphics.Canvas canvas) {
+                boolean movingNow=!moving.isEmpty() && moving.equals(pkg);
+                if(!movingNow && !((tile.isFocused() || tile==bladePreviewTile) && !springFocusActive(scopeAllApps))) return;
+                if(painter==null) painter=new FocusBorderPainter();
+                painter.draw(canvas,getWidth(),getHeight(),staticRingPad,!allApps,px(22),surfaceTint,movingNow,scopeAllApps);
+            }
+        };
+        focusRing.setTag("tile_focus_ring");
+        focusRing.setClickable(false); focusRing.setFocusable(false);
+        focusRing.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        focusRing.setElevation(px(isMovingPkg?26:20));
+        focusRing.setVisibility(isMovingPkg?View.VISIBLE:View.GONE);
+        FrameLayout.LayoutParams ringLp=new FrameLayout.LayoutParams(width+staticRingPad*2,height+staticRingPad*2);
+        ringLp.leftMargin=-staticRingPad; ringLp.topMargin=-staticRingPad;
+
         iconSlot.addView(picture,new FrameLayout.LayoutParams(-1,-1));
+        iconSlot.addView(focusRing,ringLp);
         tile.addView(iconSlot,new LinearLayout.LayoutParams(-1,height));
         String label=name(pkg);
         TextView caption=text(label,24,foreground()); caption.setSingleLine(true);
         caption.setEllipsize(android.text.TextUtils.TruncateAt.END); caption.setGravity(Gravity.CENTER);
         if(!recent)tile.addView(caption,new LinearLayout.LayoutParams(-1,px(48)));
         final boolean showCaptionRole=!recent&&(!allApps||bannerStyle);
-        final boolean alwaysLabels=store.flag("labels",false);
-        final boolean slideLabels=store.flag("focus_slide_labels",true);
+        final boolean alwaysLabels=store.flag(sk(scopeAllApps,"labels"),false);
+        final boolean slideLabels=store.flag(sk(scopeAllApps,"focus_slide_labels"),true);
         if(!showCaptionRole) {
             caption.setVisibility(View.INVISIBLE);
         } else if(alwaysLabels) {
@@ -4461,43 +4967,53 @@ public final class MainActivity extends Activity {
         }
         tile.setContentDescription(name(pkg)+(recent?" recent app":allApps?"":" home app"));
         tile.setOnFocusChangeListener((v,has)->{
-            boolean useSpring=springFocusActive();
-            float zoom=focusZoomScale(allApps);
-            boolean liquid="liquid".equals(focusMotionStyle());
+            boolean useSpring=springFocusActive(scopeAllApps);
+            float zoom=focusZoomScale(allApps,scopeAllApps);
+            boolean liquid="liquid".equals(focusMotionStyle(scopeAllApps));
             android.view.animation.Interpolator interp=useSpring&&liquid?liquidOvershoot:crispDecel;
             int dur=has?(useSpring?220:140):(useSpring?170:140);
 
-            tile.animate().translationZ(has?px(16):0).setDuration(focusDuration(dur)).start();
+            tile.animate().translationZ(has?px(16):0).setDuration(focusDuration(dur,scopeAllApps)).start();
             picture.setBackground(!allApps&&artwork.isEmpty()?new ColorDrawable(Color.TRANSPARENT):glassSurface(picture,!allApps,bannerStyle,has&&!useSpring,surfaceTint));
             picture.invalidate();
             picture.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
-                    .translationY(has?focusLift():0f)
+                    .translationY(has?focusLift(scopeAllApps):0f)
                     .translationZ(has?px(12):0)
-                    .setInterpolator(interp).setDuration(focusDuration(dur)).start();
+                    .setInterpolator(interp).setDuration(focusDuration(dur,scopeAllApps)).start();
 
-            if(!instantFocus()&&store.flag("focus_parallax",true) && (!allApps || bannerStyle)) {
-                image.animate().scaleX(has&&!instantFocus()?1.045f:1f).scaleY(has&&!instantFocus()?1.045f:1f)
-                        .setInterpolator(crispDecel).setDuration(focusDuration(has?280:180)).start();
+            boolean movingNow=!moving.isEmpty() && moving.equals(pkg);
+            boolean showStaticRing=movingNow || (has && !useSpring && !"none".equals(focusGlassStyle(scopeAllApps)));
+            focusRing.setElevation(px(movingNow?26:20));
+            focusRing.setVisibility(showStaticRing?View.VISIBLE:View.GONE);
+            focusRing.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
+                    .translationY(has?focusLift(scopeAllApps):0f)
+                    .setInterpolator(interp).setDuration(focusDuration(dur,scopeAllApps)).start();
+            if(showStaticRing) focusRing.invalidate();
+
+            if(!instantFocus(scopeAllApps)&&store.flag(sk(scopeAllApps,"focus_parallax"),true) && (!allApps || bannerStyle)) {
+                image.animate().scaleX(has&&!instantFocus(scopeAllApps)?1.045f:1f).scaleY(has&&!instantFocus(scopeAllApps)?1.045f:1f)
+                        .setInterpolator(crispDecel).setDuration(focusDuration(has?280:180,scopeAllApps)).start();
             } else {
                 image.setScaleX(1f); image.setScaleY(1f);
             }
 
             if(showCaptionRole) {
                 caption.animate().cancel();
+                float focusedCapShift=(!allApps && "pill".equals(focusBorderFit(scopeAllApps)))?px(13):(!allApps && spacedFocusBorder(scopeAllApps))?px(7):px(3);
                 if(alwaysLabels) {
                     caption.setVisibility(View.VISIBLE);
-                    caption.animate().alpha(has?1f:0.84f).translationY(has&&useSpring?px(3):0f).setDuration(focusDuration(180)).start();
+                    caption.animate().alpha(has?1f:0.84f).translationY(has?focusedCapShift:0f).setDuration(focusDuration(180,scopeAllApps)).start();
                 } else if(slideLabels) {
                     caption.setVisibility(View.VISIBLE);
-                    caption.animate().alpha(has?1f:0f).translationY(instantFocus()?0f:has?px(3):-px(5))
-                            .setInterpolator(crispDecel).setDuration(focusDuration(has?210:150)).start();
+                    caption.animate().alpha(has?1f:0f).translationY(instantFocus(scopeAllApps)?0f:has?focusedCapShift:-px(5))
+                            .setInterpolator(crispDecel).setDuration(focusDuration(has?210:150,scopeAllApps)).start();
                 } else {
                     caption.setAlpha(1f); caption.setTranslationY(0f);
                     caption.setVisibility(has?View.VISIBLE:View.INVISIBLE);
                 }
             }
 
-            SpringStage stage=recent?recentSpringStage:allApps?drawerSpringStage:homeSpringStage;
+            SpringStage stage=(recent || (!drawer && allApps))?recentSpringStage:allApps?drawerSpringStage:homeSpringStage;
             if(useSpring && stage!=null) {
                 glow.animate().cancel();
                 glow.setAlpha(0f);
@@ -4506,12 +5022,12 @@ public final class MainActivity extends Activity {
                 else stage.onTileUnfocused(tile,iconSlot);
             } else {
                 if(stage!=null) stage.hideImmediate();
-                boolean showGlow=has&&store.flag("ambient_glow",false)&&!backgroundGlow()&&glowColor!=0;
+                boolean showGlow=has&&ambientGlowEnabled(scopeAllApps)&&!backgroundGlow()&&glowColor!=0;
                 if(showGlow) {
                     glow.setVisibility(View.VISIBLE);
-                    glow.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(focusDuration(180)).start();
+                    glow.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(focusDuration(180,scopeAllApps)).start();
                 } else {
-                    glow.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(focusDuration(130))
+                    glow.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(focusDuration(130,scopeAllApps))
                         .withEndAction(()->{if(!tile.isFocused())glow.setVisibility(View.INVISIBLE);}).start();
                 }
             }
@@ -4986,7 +5502,8 @@ public final class MainActivity extends Activity {
                                 halo.setColor(store.flag("contrast")?accent():0xE8FFFFFF);
                                 float inset=halo.getStrokeWidth()/2f;
                                 android.graphics.RectF rect=new android.graphics.RectF(inset,inset,getWidth()-inset,getHeight()-inset);
-                                canvas.drawRoundRect(rect,rad,rad,halo);
+                                float innerRad=Math.max(0f,rad-inset);
+                                canvas.drawRoundRect(rect,innerRad,innerRad,halo);
                             }
                         }
                     };
@@ -5305,7 +5822,7 @@ public final class MainActivity extends Activity {
             int gap=px(24),safeEdge=Math.max(px(24),px(glowRadiusSetting()+8));
             int maxCardHeight=px(220);
             int maxCardWidth=Math.round(maxCardHeight*16f/9f);
-            RecentShortcutLayout.Plan plan=RecentShortcutLayout.fit(width,recent.size(),px(280),maxCardWidth,gap,safeEdge,Math.max(1f,focusZoomScale(true)));
+            RecentShortcutLayout.Plan plan=RecentShortcutLayout.fit(width,recent.size(),px(280),maxCardWidth,gap,safeEdge,Math.max(1f,focusZoomScale(true,false)));
             LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setClipChildren(false);row.setClipToPadding(false);
@@ -5314,12 +5831,12 @@ public final class MainActivity extends Activity {
             for(int i=0;i<plan.widths.length;i++){
                 int cardWidth=plan.widths[i];
                 int cardHeight=Math.min(maxCardHeight,Math.max(1,Math.round(cardWidth*9f/16f)));
-                View tile=appTile(recent.get(i),cardWidth,cardHeight,true,false);
+                View tile=appTile(recent.get(i),cardWidth,cardHeight,true,false,false);
                 LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(cardWidth,cardHeight);
                 if(i+1<plan.widths.length)cell.rightMargin=gap;
                 row.addView(tile,cell);rowViews.add(tile);
             }
-            recentSpringStage=new SpringStage(row,false);
+            recentSpringStage=new SpringStage(row,false,false);
             viewport.addView(recentSpringStage.host,new FrameLayout.LayoutParams(-1,-2));
             applyViewSoundPolicy(viewport);wireNavigation();
             if(focusedPkg!=null){
@@ -5554,12 +6071,26 @@ public final class MainActivity extends Activity {
         List<Runnable> actions=new ArrayList<>();
         boolean isGrid=isHomeGrid();
         String homeStyle=isGrid?"Grid dock":"Single-row dock";
+        int homeCols=columns(false);
+        String colsLabel=homeCols==4?"Large · 4 columns":homeCols==8?"Compact · 8 columns":"Comfortable · 6 columns";
+        String source=store.value("featured_source","");
+        String bannerState=!store.flag("featured")?"Off":source.isEmpty()?"Choose app":name(source);
+        String recState=store.flag("recommendations_master")?recommendationSizeName(recommendationSize()):"Off";
 
+        add(labels,actions,"§LAYOUT & ORDER",null);
         add(labels,actions,"Home layout style: "+homeStyle,()->choice("Home layout style",
                 new String[]{"Single-row dock · Classic horizontal scrolling dock","Grid dock · Fluid multi-row grid layout"},
                 isGrid?1:0,
                 idx->{
                     store.set("home_layout",idx==1?"grid":"single");
+                    rebuildContentInPlace();
+                },()->homeLayoutMenu(back)));
+
+        add(labels,actions,"Home grid density: "+colsLabel,()->choice("Home grid density",
+                new String[]{"Comfortable · 6 columns on Home","Compact · 8 columns on Home","Large · 4 columns on Home"},
+                homeCols==8?1:homeCols==4?2:0,
+                idx->{
+                    store.setNumber("columns",new int[]{6,8,4}[idx]);
                     rebuildContentInPlace();
                 },()->homeLayoutMenu(back)));
 
@@ -5592,7 +6123,16 @@ public final class MainActivity extends Activity {
             });
         }
 
-        menu("Home screen layout",labels,actions,back);
+        add(labels,actions,"§HOME CONTENT",null);
+        add(labels,actions,"@banner|Featured banner\n"+bannerState,this::bannerMenu);
+        add(labels,actions,"@sparkles|Recommendations\n"+recState,this::recommendationMenu);
+
+        add(labels,actions,"§HOME VISUALS",null);
+        add(labels,actions,"@palette|Home app icons\n"+getIconStyleSummary(false),()->appIconsSectionMenu(false,()->homeLayoutMenu(back)));
+        add(labels,actions,"@sparkles|Home focus & border\n"+focusMotionSummary(false),()->focusMotionSectionMenu(false,()->homeLayoutMenu(back)));
+        add(labels,actions,"@sparkles|Home focus glow\n"+glowSummary(false),()->focusGlowSectionMenu(false,()->homeLayoutMenu(back)));
+
+        menu("Home screen section",labels,actions,back);
     }
 
     private void allAppsLayoutMenu(Runnable back) {
@@ -5604,10 +6144,11 @@ public final class MainActivity extends Activity {
                          "custom".equals(drawerSort)?"Custom manual order":"Alphabetical (A–Z)";
         String groupingLabel=store.flag("group_by_category",false)?"Category sections":
                              store.flag("group_utilities",true)?"Separate TV utilities":"Unified flat grid";
-        int cols=columns();
+        int cols=columns(true);
         String colsLabel=cols==4?"Large · 4 columns":cols==8?"Compact · 8 columns":"Comfortable · 6 columns";
         List<String> hidden=store.list("hidden_apps");
 
+        add(labels,actions,"§LAYOUT & ORDER",null);
         add(labels,actions,"App sort order: "+sortLabel,()->choice("App sort order",
                 new String[]{
                         "Alphabetical (A–Z) · Traditional alphabetical order",
@@ -5635,11 +6176,11 @@ public final class MainActivity extends Activity {
             toast("Use D-Pad (◀ ▶ ▲ ▼) to reorder · Press OK to place");
         });
 
-        add(labels,actions,"Grid density: "+colsLabel,()->choice("Grid density",
+        add(labels,actions,"All Apps grid density: "+colsLabel,()->choice("All Apps grid density",
                 new String[]{"Comfortable · 6 columns in All Apps","Compact · 8 columns in All Apps","Large · 4 columns in All Apps"},
                 cols==8?1:cols==4?2:0,
                 idx->{
-                    store.setNumber("columns",new int[]{6,8,4}[idx]);
+                    store.setNumber("drawer_columns",new int[]{6,8,4}[idx]);
                     rebuildContentInPlace();
                 },()->allAppsLayoutMenu(back)));
 
@@ -5666,7 +6207,12 @@ public final class MainActivity extends Activity {
 
         add(labels,actions,"Manage hidden apps: "+(hidden.isEmpty()?"None hidden":hidden.size()+" hidden"),()->manageHiddenAppsBlade(()->allAppsLayoutMenu(back)));
 
-        menu("All Apps section layout",labels,actions,back);
+        add(labels,actions,"§ALL APPS VISUALS",null);
+        add(labels,actions,"@palette|All Apps icons\n"+getIconStyleSummary(true),()->appIconsSectionMenu(true,()->allAppsLayoutMenu(back)));
+        add(labels,actions,"@sparkles|All Apps focus & border\n"+focusMotionSummary(true),()->focusMotionSectionMenu(true,()->allAppsLayoutMenu(back)));
+        add(labels,actions,"@sparkles|All Apps focus glow\n"+glowSummary(true),()->focusGlowSectionMenu(true,()->allAppsLayoutMenu(back)));
+
+        menu("All Apps section",labels,actions,back);
     }
 
     private void manageHiddenAppsBlade(Runnable back) {
@@ -5707,20 +6253,27 @@ public final class MainActivity extends Activity {
         String source=store.value("featured_source","");
         String bannerState=!store.flag("featured")?"Off":source.isEmpty()?"Choose app":name(source);
         String recState=store.flag("recommendations_master")?recommendationSizeName(recommendationSize()):"Off";
-        add(labels,actions,"§PERSONALIZE",null);
+
+        add(labels,actions,"§QUICK PRESETS",null);
         add(labels,actions,"@sparkles|Living-room scenes\n"+sceneSummary(),()->scenesMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@palette|Appearance\n"+themeName()+" · "+getIconStyleSummary(),this::appearanceMenu);
-        add(labels,actions,"@home|Home screen section\n"+homeLayoutSummary(),()->homeLayoutMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@grid|All Apps section\n"+drawerLayoutSummary(),()->allAppsLayoutMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@wifi|Wallpapers & QR studio\n"+backgroundSummary(),()->backgroundMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@sparkles|Glass & surfaces\n"+glassSurfacesSummary(),()->glassSurfacesMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@settings|Quick Settings\n"+quickSettingsSummary(),()->quickSettingsMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@sparkles|Focus glow\n"+glowSummary(),()->focusGlowMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@sparkles|Focus motion\n"+focusMotionSummary(),()->focusMotionMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@sound|UI sounds\n"+(sfx!=null?sfx.summary():"On"),()->soundMenu(this::lumaSettingsMenu));
-        add(labels,actions,"@clock|Idle screensaver\n"+screensaverSummary(),()->screensaverMenu(this::lumaSettingsMenu));
+
+        add(labels,actions,"§HOME SCREEN SECTION",null);
+        add(labels,actions,"@home|Home layout & content\n"+homeLayoutSummary(),()->homeLayoutMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@palette|Home app icons\n"+getIconStyleSummary(false),()->appIconsSectionMenu(false,this::lumaSettingsMenu));
+        add(labels,actions,"@sparkles|Home focus & border\n"+focusMotionSummary(false),()->focusMotionSectionMenu(false,this::lumaSettingsMenu));
         add(labels,actions,"@banner|Featured banner\n"+bannerState,this::bannerMenu);
         add(labels,actions,"@sparkles|Recommendations\n"+recState,this::recommendationMenu);
+
+        add(labels,actions,"§ALL APPS SECTION",null);
+        add(labels,actions,"@grid|All Apps layout & apps\n"+drawerLayoutSummary(),()->allAppsLayoutMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@palette|All Apps icons\n"+getIconStyleSummary(true),()->appIconsSectionMenu(true,this::lumaSettingsMenu));
+        add(labels,actions,"@sparkles|All Apps focus & border\n"+focusMotionSummary(true),()->focusMotionSectionMenu(true,this::lumaSettingsMenu));
+
+        add(labels,actions,"§SHARED APPEARANCE",null);
+        add(labels,actions,"@palette|Appearance & clock\n"+themeName()+" · "+clockStyleName(),this::appearanceMenu);
+        add(labels,actions,"@wifi|Wallpapers & QR studio\n"+backgroundSummary(),()->backgroundMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@sparkles|Glass & surfaces\n"+glassSurfacesSummary(),()->glassSurfacesMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@sparkles|Focus glow\n"+glowOverviewSummary(),()->focusGlowMenu(this::lumaSettingsMenu));
         add(labels,actions,"@clock|Recent shortcuts: "+onOff(store.flag("recents", true)),()->{
             store.setFlag("recents",!store.flag("recents", true));render();lumaSettingsMenu();
         });
@@ -5729,12 +6282,12 @@ public final class MainActivity extends Activity {
                 store.list("recent_apps",new ArrayList<>());render();toast("Local recent history cleared");lumaSettingsMenu();
             });
         }
-        if (!store.list("removed_favorites").isEmpty()) {
-            add(labels,actions,"Restore all Home icons",()->{
-                store.list("removed_favorites",new ArrayList<>());store.setFlag("favorites_custom_only",false);
-                syncFavorites();render();toast("All regular apps restored to Home");lumaSettingsMenu();
-            });
-        }
+
+        add(labels,actions,"§EXPERIENCE & OVERLAYS",null);
+        add(labels,actions,"@settings|Quick Settings\n"+quickSettingsSummary(),()->quickSettingsMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@sound|UI sounds\n"+(sfx!=null?sfx.summary():"On"),()->soundMenu(this::lumaSettingsMenu));
+        add(labels,actions,"@clock|Idle screensaver\n"+screensaverSummary(),()->screensaverMenu(this::lumaSettingsMenu));
+
         add(labels,actions,"§TV & LAUNCHER",null);
         add(labels,actions,"@hdmi|HDMI inputs: "+hdmiInputs().size()+" shown",this::inputMenu);
         add(labels,actions,"@display|Screen mirroring",this::screenMirroringMenu);
@@ -5743,6 +6296,7 @@ public final class MainActivity extends Activity {
                 ? "Active · TV remote overlay enabled"
                 : "Prominent disclosure & setup";
         add(labels,actions,"@settings|Remote overlay & accessibility\n"+a11ySummary,()->showAccessibilityDisclosureBlade(this::lumaSettingsMenu));
+
         add(labels,actions,"§SYSTEM",null);
         add(labels,actions,"@display|Picture & display ↗",()->openSystemIntent(Settings.ACTION_DISPLAY_SETTINGS,"android.settings.PICTURE_SETTINGS"));
         add(labels,actions,"@sound|Sound & audio ↗",()->openSystemIntent(Settings.ACTION_SOUND_SETTINGS));
@@ -5756,14 +6310,19 @@ public final class MainActivity extends Activity {
     private static final String[] SCENE_STR_KEYS={
             "background","background_treatment","theme","ui_surface_style",
             "icon_style","icon_color","icon_shape","icon_background","icon_effects",
-            "glow_color_mode","focus_motion_style","focus_glass_style","clock_style","ui_sounds_pack"
+            "glow_color_mode","focus_motion_style","focus_glass_style","focus_border_fit",
+            "drawer_icon_style","drawer_icon_color","drawer_icon_shape","drawer_icon_background","drawer_icon_effects",
+            "drawer_glow_color_mode","drawer_focus_motion_style","drawer_focus_glass_style","drawer_focus_border_fit",
+            "clock_style","ui_sounds_pack"
     };
     private static final String[] SCENE_INT_KEYS={
             "dimming","color_intensity","glass_frost","glass_sheen",
-            "icon_size_pct","glow_intensity","glow_radius","focus_spring_speed","focus_zoom_mode","clock_size"
+            "icon_size_pct","glow_intensity","glow_radius","focus_spring_speed","focus_zoom_mode",
+            "drawer_icon_size_pct","drawer_glow_intensity","drawer_glow_radius","drawer_focus_spring_speed","drawer_focus_zoom_mode",
+            "clock_size"
     };
     private static final String[] SCENE_BOOL_KEYS={
-            "glass_refraction","ambient_glow","ui_sounds_enabled"
+            "glass_refraction","ambient_glow","drawer_ambient_glow","ui_sounds_enabled"
     };
     private String sceneDisplayName(String id) {
         if("daylight".equals(id)) return "Daylight Gallery";
@@ -5898,6 +6457,11 @@ public final class MainActivity extends Activity {
         } else {
             return false;
         }
+        if(!"custom".equals(id)) {
+            copyHomeIconsToAllApps();
+            copyHomeFocusToAllApps();
+            copyHomeGlowToAllApps();
+        }
         store.set("active_scene",id);
         IconStylingEngine.clearCache();
         resetWallpaperSlideshowTimer();
@@ -6029,30 +6593,33 @@ public final class MainActivity extends Activity {
         int clockSize=store.number("clock_size",176);
         String clockLabel=clockSize==115?"Small":clockSize==138?"Medium":"Large";
         menu("Appearance",Arrays.asList(
-                "§THEME & WALLPAPER",
+                "§SHARED THEME & SURFACES",
                 "Background: "+bgLabel,
                 "Menu theme: "+themeName(),
                 "Glass & surfaces: "+glassSurfacesSummary(),
-                "@sparkles|Volume HUD appearance: "+volumeHudAppearanceSummary(),
                 "Wallpaper tint: "+colorIntensity()+"%",
-                "Focus glow: "+glowSummary(),
-                "Focus motion: "+focusMotionSummary(),
-                "§APP ICONS",
-                "@palette|App icons: "+getIconStyleSummary(),
-                "§LAYOUT & BARS",
-                "App layout & arrangement: "+appLayoutSummary(),
-                "Tile size: "+(columns()==4?"Large":columns()==8?"Compact":"Comfortable"),
+                "@sparkles|Volume HUD appearance: "+volumeHudAppearanceSummary(),
+                "High contrast: "+onOff(store.flag("contrast")),
+                "@sparkles|3D door perspective: "+getSettingsPerspectiveSummary(),
+                "§HOME SCREEN SECTION",
+                "@palette|Home app icons\n"+getIconStyleSummary(false),
+                "@sparkles|Home focus & border\n"+focusMotionSummary(false),
+                "@sparkles|Home focus glow\n"+glowSummary(false),
+                "@home|Home layout\n"+homeLayoutSummary(),
+                "Always show Home names: "+onOff(store.flag("labels",false)),
+                "§ALL APPS SECTION",
+                "@palette|All Apps icons\n"+getIconStyleSummary(true),
+                "@sparkles|All Apps focus & border\n"+focusMotionSummary(true),
+                "@sparkles|All Apps focus glow\n"+glowSummary(true),
+                "@grid|All Apps layout\n"+drawerLayoutSummary(),
+                "Always show All Apps names: "+onOff(store.flag("drawer_labels",false)),
+                "§HOME HEADER & DOCK",
                 "Clock size: "+clockLabel,
                 "Clock style: "+clockStyleName(),
                 "Time-of-day greeting: "+onOff(store.flag("show_greeting",true)),
                 "Quick glance widget: "+onOff(store.flag("show_glance",true)),
                 "Weather & forecast: "+(latestWeather!=null?(latestWeather.tempDisplay()+" · "+latestWeather.city):"Open"),
-                "Bottom dock bar: "+onOff(store.flag("show_dock",true)),
-                "Always show app names: "+onOff(store.flag("labels",false)),
-                "High contrast: "+onOff(store.flag("contrast")),
-                "Separate TV utilities: "+onOff(store.flag("group_utilities",true)),
-                "§3D WORKSPACE",
-                "@sparkles|3D door perspective: "+getSettingsPerspectiveSummary()),
+                "Bottom dock bar: "+onOff(store.flag("show_dock",true))),
                 Arrays.asList(
                         null,
                         this::backgroundMenu,
@@ -6064,20 +6631,23 @@ public final class MainActivity extends Activity {
                                     updateWorkspaceAndMenuSurfaces();
                                 },this::appearanceMenu),
                         ()->glassSurfacesMenu(this::appearanceMenu),
-                        ()->volumeHudAppearanceMenu(this::appearanceMenu),
                         this::colorIntensityDialog,
-                        ()->focusGlowMenu(this::appearanceMenu),
-                        ()->focusMotionMenu(this::appearanceMenu),
+                        ()->volumeHudAppearanceMenu(this::appearanceMenu),
+                        ()->{store.setFlag("contrast",!store.flag("contrast"));rebuildContentInPlace();updateWorkspaceAndMenuSurfaces();appearanceMenu();},
+                        ()->perspectiveMenu(this::appearanceMenu),
                         null,
-                        ()->appIconsMenu(this::appearanceMenu),
+                        ()->appIconsSectionMenu(false,this::appearanceMenu),
+                        ()->focusMotionSectionMenu(false,this::appearanceMenu),
+                        ()->focusGlowSectionMenu(false,this::appearanceMenu),
+                        ()->homeLayoutMenu(this::appearanceMenu),
+                        ()->{store.setFlag("labels",!store.flag("labels",false));rebuildContentInPlace();appearanceMenu();},
                         null,
-                        ()->appLayoutMenu(this::appearanceMenu),
-                        ()->choice("Tile size",new String[]{"Compact · 8 columns in All Apps","Comfortable · 6 columns in All Apps","Large · 4 columns in All Apps"},
-                                columns()==8?0:columns()==6?1:2,
-                                index->{
-                                    store.setNumber("columns",new int[]{8,6,4}[index]);
-                                    rebuildContentInPlace();
-                                },this::appearanceMenu),
+                        ()->appIconsSectionMenu(true,this::appearanceMenu),
+                        ()->focusMotionSectionMenu(true,this::appearanceMenu),
+                        ()->focusGlowSectionMenu(true,this::appearanceMenu),
+                        ()->allAppsLayoutMenu(this::appearanceMenu),
+                        ()->{store.setFlag("drawer_labels",!store.flag("drawer_labels",false));rebuildContentInPlace();appearanceMenu();},
+                        null,
                         ()->choice("Clock size",new String[]{"Small","Medium","Large"},clockSize==115?0:clockSize==138?1:2,
                                 index->{
                                     store.setNumber("clock_size",new int[]{115,138,176}[index]);
@@ -6093,12 +6663,7 @@ public final class MainActivity extends Activity {
                             if(!next)toast("Quick actions move to the top");
                             if(dockBar!=null) dockBar.setVisibility(next?View.VISIBLE:View.GONE);
                             appearanceMenu();
-                        },
-                        ()->{store.setFlag("labels",!store.flag("labels",false));rebuildContentInPlace();appearanceMenu();},
-                        ()->{store.setFlag("contrast",!store.flag("contrast"));rebuildContentInPlace();updateWorkspaceAndMenuSurfaces();appearanceMenu();},
-                        ()->{store.setFlag("group_utilities",!store.flag("group_utilities",true));syncFavorites();rebuildContentInPlace();appearanceMenu();},
-                        null,
-                        ()->perspectiveMenu(this::appearanceMenu)),this::lumaSettingsMenu);
+                        }),this::lumaSettingsMenu);
     }
 
     private String quickSettingsLayoutName(String layout) {
@@ -6518,21 +7083,23 @@ public final class MainActivity extends Activity {
                 back);
     }
 
-    private float iconSizeScale() {
-        return Math.max(0.65f, Math.min(1.35f, store.number("icon_size_pct", 100) / 100f));
+    private float iconSizeScale() { return iconSizeScale(false); }
+    private float iconSizeScale(boolean allApps) {
+        return Math.max(0.65f, Math.min(1.35f, store.number(sk(allApps, "icon_size_pct"), 100) / 100f));
     }
 
-    private IconStylingEngine.Config iconConfig() {
-        String ef = store.value("icon_effects", "shadow");
+    private IconStylingEngine.Config iconConfig() { return iconConfig(false); }
+    private IconStylingEngine.Config iconConfig(boolean allApps) {
+        String ef = store.value(sk(allApps, "icon_effects"), "shadow");
         if ("glass".equals(ef)) ef = "shadow";
         // Outer icon containers now scale by iconSizeScale(), so keep inner glyph proportion at 100%
         // so the shape, glass plate, rim, and inner glyph all scale together as a single unit.
         return new IconStylingEngine.Config(
-                store.value("icon_style", "brand"),
-                store.value("icon_color", "original"),
-                store.value("icon_shape", "circle"),
+                store.value(sk(allApps, "icon_style"), "brand"),
+                store.value(sk(allApps, "icon_color"), "original"),
+                store.value(sk(allApps, "icon_shape"), "circle"),
                 100,
-                store.value("icon_background", "auto"),
+                store.value(sk(allApps, "icon_background"), "auto"),
                 ef,
                 accent(),
                 // Same glass inputs as the dock / control surfaces, so glass icons follow them exactly.
@@ -6544,89 +7111,243 @@ public final class MainActivity extends Activity {
         );
     }
 
-    private IconStylingEngine.Config iconConfig(String pkg){
-        IconStylingEngine.Config cfg=iconConfig();
+    private IconStylingEngine.Config iconConfig(String pkg){ return iconConfig(pkg, false); }
+    private IconStylingEngine.Config iconConfig(String pkg, boolean allApps){
+        IconStylingEngine.Config cfg=iconConfig(allApps);
         if(store.flag("icon_original."+pkg))return new IconStylingEngine.Config("original","original",cfg.shape,cfg.sizePct,"auto","none",cfg.accentColor);
         return cfg;
     }
-    private String getIconStyleSummary() {
-        String st = store.value("icon_style", "brand");
+    private String getIconStyleSummary() { return getIconStyleSummary(false); }
+    private String getIconStyleSummary(boolean allApps) {
+        String st = store.value(sk(allApps, "icon_style"), "brand");
         String cap = st.substring(0, 1).toUpperCase() + st.substring(1);
-        String sh = store.value("icon_shape", "circle");
+        String sh = store.value(sk(allApps, "icon_shape"), "circle");
         String shCap = sh.substring(0, 1).toUpperCase() + sh.substring(1);
-        int sz = store.number("icon_size_pct", 100);
+        int sz = store.number(sk(allApps, "icon_size_pct"), 100);
         return cap + " · " + shCap + " · " + sz + "%";
     }
 
-    private float iconShapeRadius(float w, float h) {
-        String sh = store.value("icon_shape", "circle");
+    private float iconShapeRadius(float w, float h) { return iconShapeRadius(w, h, false); }
+    private float iconShapeRadius(float w, float h, boolean allApps) {
+        String sh = store.value(sk(allApps, "icon_shape"), "circle");
         return IconStylingEngine.getShapeCornerRadius(sh, Math.min(w, h));
     }
 
+    private void applyIconShapeOutline(View view, android.graphics.Outline outline) { applyIconShapeOutline(view, outline, false); }
+    private void applyIconShapeOutline(View view, android.graphics.Outline outline, boolean allApps) {
+        int w = view.getWidth(), h = view.getHeight();
+        if (w <= 0 || h <= 0) return;
+        float rad = iconShapeRadius(w, h, allApps);
+        if (rad >= Math.min(w, h) / 2f - 1f) outline.setOval(0, 0, w, h);
+        else outline.setRoundRect(0, 0, w, h, Math.round(rad));
+    }
+
+    private void clearStageFocusPreview() {
+        View prev=bladePreviewTile;
+        bladePreviewTile=null;
+        if(prev instanceof ViewGroup && ((ViewGroup)prev).getChildCount()>0) {
+            View slot=((ViewGroup)prev).getChildAt(0);
+            if(slot instanceof ViewGroup) {
+                ViewGroup sg=(ViewGroup)slot;
+                for(int i=0;i<sg.getChildCount();i++) {
+                    View ch=sg.getChildAt(i);
+                    Object tag=ch.getTag();
+                    if("tile_picture".equals(tag)) {
+                        ch.animate().cancel();
+                        ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f); ch.setTranslationZ(0f);
+                    } else if("tile_focus_ring".equals(tag)) {
+                        ch.animate().cancel();
+                        ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f);
+                        ch.setVisibility(View.GONE);
+                    }
+                }
+            }
+        }
+    }
+
+    private void previewFocusBorderOnStage() { previewFocusBorderOnStage(false); }
+    private void previewFocusBorderOnStage(boolean targetAllApps) {
+        if(destroyed || !isBladeActive || drawer!=targetAllApps || appViews.isEmpty()) return;
+        clearStageFocusPreview();
+        View target=(lastFocus!=null && !lastFocus.isEmpty())?views.get(lastFocus):null;
+        int idx=target!=null?appViews.indexOf(target):-1;
+        if(!targetAllApps) {
+            if(idx<0 || idx>=5) target=appViews.get(Math.min(2,appViews.size()-1));
+        } else {
+            if(idx<0 || idx>=6) target=appViews.get(0);
+        }
+        final View tile=target;
+        if(!(tile instanceof ViewGroup) || ((ViewGroup)tile).getChildCount()==0) return;
+        final View iconSlot=((ViewGroup)tile).getChildAt(0);
+        if(!(iconSlot instanceof ViewGroup)) return;
+        final String pkg=tile.getTag() instanceof String?(String)tile.getTag():"";
+        bladePreviewTile=tile;
+        final SpringStage stage=targetAllApps?(recentSection!=null && views.get("recent."+pkg)==tile?recentSpringStage:drawerSpringStage):homeSpringStage;
+        final Runnable applyPreview=()->{
+            if(destroyed || !isBladeActive || bladePreviewTile!=tile || !tile.isAttachedToWindow()) return;
+            int w=iconSlot.getWidth(), h=iconSlot.getHeight();
+            if(w<=0 || h<=0) return;
+            float zoom=focusZoomScale(targetAllApps,targetAllApps);
+            float lift=focusLift(targetAllApps);
+            ViewGroup sg=(ViewGroup)iconSlot;
+            for(int i=0;i<sg.getChildCount();i++) {
+                View ch=sg.getChildAt(i);
+                Object tag=ch.getTag();
+                if("tile_picture".equals(tag)) {
+                    ch.animate().cancel();
+                    ch.setScaleX(zoom); ch.setScaleY(zoom); ch.setTranslationY(lift); ch.setTranslationZ(px(12));
+                } else if("tile_focus_ring".equals(tag)) {
+                    boolean showStatic=!springFocusActive(targetAllApps) && !"none".equals(focusGlassStyle(targetAllApps));
+                    ch.animate().cancel();
+                    ch.setScaleX(zoom); ch.setScaleY(zoom); ch.setTranslationY(lift);
+                    ch.setVisibility(showStatic?View.VISIBLE:View.GONE);
+                    if(showStatic) ch.invalidate();
+                }
+            }
+            if(springFocusActive(targetAllApps) && stage!=null && (stage==homeSpringStage || stage==drawerSpringStage || stage==recentSpringStage)) {
+                stage.commitTarget(iconSlot,w,h,resolveGlowColor(pkg,targetAllApps));
+            }
+        };
+        if(iconSlot.getWidth()>0 && (stage==null || stage.host.getWidth()>0)) {
+            iconSlot.post(applyPreview);
+        } else {
+            iconSlot.getViewTreeObserver().addOnGlobalLayoutListener(new android.view.ViewTreeObserver.OnGlobalLayoutListener() {
+                @Override public void onGlobalLayout() {
+                    if(iconSlot.getWidth()>0 && (stage==null || stage.host.getWidth()>0)) {
+                        if(iconSlot.getViewTreeObserver().isAlive()) iconSlot.getViewTreeObserver().removeOnGlobalLayoutListener(this);
+                        applyPreview.run();
+                    }
+                }
+            });
+        }
+    }
+
+    private void hideActivePreviewStages() {
+        clearStageFocusPreview();
+        if (homeSpringStage != null) homeSpringStage.hideImmediate();
+        if (drawerSpringStage != null) drawerSpringStage.hideImmediate();
+        if (recentSpringStage != null) recentSpringStage.hideImmediate();
+    }
+
+    private void focusBorderFitChoice(Runnable back) { focusBorderFitChoice(false, back); }
+    private void focusBorderFitChoice(boolean allApps, Runnable back) {
+        String[] keys = {"spaced", "flush", "double", "frosted", "neon", "corners", "dashed", "prism", "pill"};
+        String[] options = {
+                "Spaced concentric · Floats cleanly outside the icon shape",
+                "Flush hairline · Hugs the icon edge with contrast outline",
+                "Double halo · Dual concentric inner and outer rings",
+                "Frosted glass · Wide translucent glass frame with glossy rim",
+                "Neon aura · Layered vivid glow hugging the icon shape",
+                "Corner brackets · Precision curved brackets at the four corners",
+                "Precision stitch · Symmetrical seamless dashed contour",
+                "Iridescent prism · Soft multi-tone chromatic glass shimmer",
+                "Minimal pill · Sleek floating indicator bar beneath the icon"
+        };
+        String title = allApps ? "All Apps focus border" : "Home focus border";
+        int selected = Math.max(0, java.util.Arrays.asList(keys).indexOf(focusBorderFit(allApps)));
+        choice(title, options, selected, idx -> {
+            store.set(sk(allApps, "focus_border_fit"), keys[idx]);
+            rebuildContentInPlace();
+            previewFocusBorderOnStage(allApps);
+        }, () -> {
+            hideActivePreviewStages();
+            back.run();
+        });
+        previewFocusBorderOnStage(allApps);
+    }
+
     private Drawable styledIconDrawable(String pkg, Drawable original, int w, int h) {
+        return styledIconDrawable(pkg, original, w, h, false);
+    }
+    private Drawable styledIconDrawable(String pkg, Drawable original, int w, int h, boolean allApps) {
         if (original == null) return null;
-        return IconStylingEngine.getStyledIcon(this, pkg, original, w, h, iconConfig(pkg));
+        return IconStylingEngine.getStyledIcon(this, pkg, original, w, h, iconConfig(pkg, allApps));
     }
 
     private void appIconsMenu(Runnable back) {
-        String curStyle = store.value("icon_style", "brand");
-        String curColor = store.value("icon_color", "original");
-        String curShape = store.value("icon_shape", "circle");
-        int curSize = store.number("icon_size_pct", 100);
-        String curBg = store.value("icon_background", "auto");
-        String curEffects = store.value("icon_effects", "shadow");
+        List<String> labels = new ArrayList<>();
+        List<Runnable> actions = new ArrayList<>();
+        add(labels, actions, "§SELECT PAGE SECTION", null);
+        add(labels, actions, "@home|Home icons section\n" + getIconStyleSummary(false) + " · " + focusBorderFitName(false),
+                () -> appIconsSectionMenu(false, () -> appIconsMenu(back)));
+        add(labels, actions, "@grid|All Apps icons section\n" + getIconStyleSummary(true) + " · " + focusBorderFitName(true),
+                () -> appIconsSectionMenu(true, () -> appIconsMenu(back)));
+        add(labels, actions, "§SYNC", null);
+        add(labels, actions, "Copy Home icon look to All Apps", () -> {
+            copyHomeIconsToAllApps();
+            IconStylingEngine.clearCache();
+            rebuildContentInPlace();
+            toast("All Apps icons synced to match Home");
+            appIconsMenu(back);
+        });
+        menu("App icons", labels, actions, back);
+    }
 
-        menu("App icons", Arrays.asList(
+    private void appIconsSectionMenu(boolean allApps, Runnable back) {
+        String curStyle = store.value(sk(allApps, "icon_style"), "brand");
+        String curColor = store.value(sk(allApps, "icon_color"), "original");
+        String curShape = store.value(sk(allApps, "icon_shape"), "circle");
+        int curSize = store.number(sk(allApps, "icon_size_pct"), 100);
+        String curBg = store.value(sk(allApps, "icon_background"), "auto");
+        String curEffects = store.value(sk(allApps, "icon_effects"), "shadow");
+        String sectionTitle = allApps ? "All Apps icons" : "Home app icons";
+
+        menu(sectionTitle, Arrays.asList(
                 "§BUILT-IN ICON STYLES",
                 "Style: " + iconStyleDisplayName(curStyle),
                 "§COLOR & SHAPE",
                 "Layered logo color: " + iconColorDisplayName(curColor),
                 "Shape: " + iconShapeDisplayName(curShape),
-                "§SIZE & BACKGROUND",
+                "§SIZE & MATERIAL",
                 "Size: " + curSize + "% · " + (curSize == 85 ? "Compact" : curSize == 115 ? "Large" : curSize == 130 ? "Extra Large" : "Standard"),
                 "Background: " + iconBackgroundDisplayName(curBg),
                 "Effects: " + iconEffectsDisplayName(curEffects),
+                "§FOCUS BORDER",
+                "Focus border: " + focusBorderFitName(allApps),
                 "§LIVE PREVIEW",
                 "@sparkles|Interactive preview & fine-tune",
                 "§RESET",
-                "Restore Brand defaults"),
+                allApps ? "Restore All Apps icon defaults" : "Restore Home icon defaults"),
                 Arrays.asList(
                         null,
-                        () -> iconStyleChoice(back),
+                        () -> iconStyleChoice(allApps, back),
                         null,
-                        () -> iconColorChoice(back),
-                        () -> iconShapeChoice(back),
+                        () -> iconColorChoice(allApps, back),
+                        () -> iconShapeChoice(allApps, back),
                         null,
-                        () -> iconSizeChoice(back),
-                        () -> iconBackgroundChoice(back),
-                        () -> iconEffectsChoice(back),
+                        () -> iconSizeChoice(allApps, back),
+                        () -> iconBackgroundChoice(allApps, back),
+                        () -> iconEffectsChoice(allApps, back),
                         null,
-                        () -> appIconPreviewBlade(back),
+                        () -> focusBorderFitChoice(allApps, () -> appIconsSectionMenu(allApps, back)),
+                        null,
+                        () -> appIconPreviewBlade(allApps, back),
                         null,
                         () -> {
-                            store.set("icon_style", "brand");
-                            store.set("icon_color", "original");
-                            store.set("icon_shape", "circle");
-                            store.setNumber("icon_size_pct", 100);
-                            store.set("icon_background", "auto");
-                            store.set("icon_effects", "shadow");
+                            store.set(sk(allApps, "icon_style"), "brand");
+                            store.set(sk(allApps, "icon_color"), "original");
+                            store.set(sk(allApps, "icon_shape"), "circle");
+                            store.setNumber(sk(allApps, "icon_size_pct"), 100);
+                            store.set(sk(allApps, "icon_background"), "auto");
+                            store.set(sk(allApps, "icon_effects"), "shadow");
+                            store.set(sk(allApps, "focus_border_fit"), "spaced");
                             IconStylingEngine.clearCache();
                             rebuildContentInPlace();
-                            toast("Brand defaults restored");
-                            appIconsMenu(back);
+                            toast((allApps ? "All Apps" : "Home") + " icon defaults restored");
+                            appIconsSectionMenu(allApps, back);
                         }
                 ), back);
     }
 
-    private void iconStyleChoice(Runnable back){
+    private void iconStyleChoice(boolean allApps, Runnable back){
         String[] keys={"brand","minimalist","monochrome","paper","glass","dark","flat","outlined","original"};
         String[] labels={"Brand - Balanced original logos","Minimalist - Quiet matte surface","Monochrome - Detailed grayscale","Paper-like - Warm matte texture","Glass - Translucent light and rim","Dark - Deep obsidian surface","Flat - Solid accent without depth","Outlined - Fine contour framing","Original - Complete untouched artwork"};
-        int selected=java.util.Arrays.asList(keys).indexOf(store.value("icon_style","brand"));
-        choice("Icon style",labels,Math.max(0,selected),idx->{store.set("icon_style",keys[idx]);IconStylingEngine.clearCache();rebuildContentInPlace();},()->appIconsMenu(back));
+        int selected=java.util.Arrays.asList(keys).indexOf(store.value(sk(allApps,"icon_style"),"brand"));
+        choice(allApps?"All Apps icon style":"Home icon style",labels,Math.max(0,selected),idx->{store.set(sk(allApps,"icon_style"),keys[idx]);IconStylingEngine.clearCache();rebuildContentInPlace();},()->appIconsSectionMenu(allApps,back));
     }
 
-    private void iconColorChoice(Runnable back) {
-        String curCol = store.value("icon_color", "original");
+    private void iconColorChoice(boolean allApps, Runnable back) {
+        String curCol = store.value(sk(allApps, "icon_color"), "original");
         String[] options = {
                 "Pure White - White layered logos",
                 "Obsidian Black · Deep matte charcoal",
@@ -6635,15 +7356,15 @@ public final class MainActivity extends Activity {
         };
         int selected = "black".equals(curCol) ? 1 : "accent".equals(curCol) ? 2 : "original".equals(curCol) ? 3 : 0;
         String[] keys = {"white", "black", "accent", "original"};
-        choice("Icon color", options, selected, idx -> {
-            store.set("icon_color", keys[idx]);
+        choice(allApps ? "All Apps icon color" : "Home icon color", options, selected, idx -> {
+            store.set(sk(allApps, "icon_color"), keys[idx]);
             IconStylingEngine.clearCache();
             rebuildContentInPlace();
-        }, () -> appIconsMenu(back));
+        }, () -> appIconsSectionMenu(allApps, back));
     }
 
-    private void iconShapeChoice(Runnable back) {
-        String curSh = store.value("icon_shape", "circle");
+    private void iconShapeChoice(boolean allApps, Runnable back) {
+        String curSh = store.value(sk(allApps, "icon_shape"), "circle");
         String[] options = {
                 "Circular · Classic circular discs (Default)",
                 "Squircle · Smooth continuous curvature (38%)",
@@ -6652,15 +7373,20 @@ public final class MainActivity extends Activity {
         };
         int selected = "squircle".equals(curSh) ? 1 : "rounded".equals(curSh) ? 2 : "square".equals(curSh) ? 3 : 0;
         String[] keys = {"circle", "squircle", "rounded", "square"};
-        choice("Icon shape", options, selected, idx -> {
-            store.set("icon_shape", keys[idx]);
+        choice(allApps ? "All Apps icon shape" : "Home icon shape", options, selected, idx -> {
+            store.set(sk(allApps, "icon_shape"), keys[idx]);
             IconStylingEngine.clearCache();
             rebuildContentInPlace();
-        }, () -> appIconsMenu(back));
+            previewFocusBorderOnStage(allApps);
+        }, () -> {
+            hideActivePreviewStages();
+            appIconsSectionMenu(allApps, back);
+        });
+        previewFocusBorderOnStage(allApps);
     }
 
-    private void iconSizeChoice(Runnable back) {
-        int curSz = store.number("icon_size_pct", 100);
+    private void iconSizeChoice(boolean allApps, Runnable back) {
+        int curSz = store.number(sk(allApps, "icon_size_pct"), 100);
         String[] options = {
                 "Compact · 85% scale with spacious margins",
                 "Standard · 100% scale (Default)",
@@ -6669,14 +7395,20 @@ public final class MainActivity extends Activity {
         };
         int selected = curSz == 85 ? 0 : curSz == 115 ? 2 : curSz == 130 ? 3 : 1;
         int[] values = {85, 100, 115, 130};
-        choice("Icon size", options, selected, idx -> {
-            store.setNumber("icon_size_pct", values[idx]);
+        choice(allApps ? "All Apps icon size" : "Home icon size", options, selected, idx -> {
+            store.setNumber(sk(allApps, "icon_size_pct"), values[idx]);
             IconStylingEngine.clearCache();
             rebuildContentInPlace();
-        }, () -> appIconsMenu(back));
+            previewFocusBorderOnStage(allApps);
+        }, () -> {
+            hideActivePreviewStages();
+            appIconsSectionMenu(allApps, back);
+        });
+        previewFocusBorderOnStage(allApps);
     }
 
-    private void iconBackgroundChoice(Runnable back){
+    private void iconBackgroundChoice(Runnable back) { iconBackgroundChoice(false, back); }
+    private void iconBackgroundChoice(boolean allApps, Runnable back){
         String[] keys={"auto","glass","solid_dark","transparent","gradient"};
         String[] labels={
                 "Style default · Material follows the style",
@@ -6685,12 +7417,13 @@ public final class MainActivity extends Activity {
                 "Transparent · No surrounding plate",
                 "Accent Gradient · Wallpaper color"
         };
-        int selected=java.util.Arrays.asList(keys).indexOf(store.value("icon_background","auto"));
-        choice("Icon background",labels,Math.max(0,selected),idx->{store.set("icon_background",keys[idx]);IconStylingEngine.clearCache();rebuildContentInPlace();},()->appIconsMenu(back));
+        int selected=java.util.Arrays.asList(keys).indexOf(store.value(sk(allApps,"icon_background"),"auto"));
+        choice(allApps?"All Apps icon background":"Home icon background",labels,Math.max(0,selected),idx->{store.set(sk(allApps,"icon_background"),keys[idx]);IconStylingEngine.clearCache();rebuildContentInPlace();},()->appIconsSectionMenu(allApps,back));
     }
 
-    private void iconEffectsChoice(Runnable back) {
-        String curEf = store.value("icon_effects", "shadow");
+    private void iconEffectsChoice(Runnable back) { iconEffectsChoice(false, back); }
+    private void iconEffectsChoice(boolean allApps, Runnable back) {
+        String curEf = store.value(sk(allApps, "icon_effects"), "shadow");
         if ("glass".equals(curEf)) curEf = "shadow";
         String[] options = {
                 "Soft Shadow · Subtle ambient drop shadow (Default)",
@@ -6700,11 +7433,11 @@ public final class MainActivity extends Activity {
         };
         int selected = "border".equals(curEf) ? 1 : "depth".equals(curEf) ? 2 : "none".equals(curEf) ? 3 : 0;
         String[] keys = {"shadow", "border", "depth", "none"};
-        choice("Icon effects", options, selected, idx -> {
-            store.set("icon_effects", keys[idx]);
+        choice(allApps ? "All Apps icon effects" : "Home icon effects", options, selected, idx -> {
+            store.set(sk(allApps, "icon_effects"), keys[idx]);
             IconStylingEngine.clearCache();
             rebuildContentInPlace();
-        }, () -> appIconsMenu(back));
+        }, () -> appIconsSectionMenu(allApps, back));
     }
 
     private String[] findSampleIconPackages() {
@@ -6742,11 +7475,11 @@ public final class MainActivity extends Activity {
         return list.toArray(new String[0]);
     }
 
-    private void appIconPreviewBlade(Runnable back) {
+    private void appIconPreviewBlade(boolean allApps, Runnable back) {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
 
-        TextView title = text("Live App Icon Preview", 22, foreground());
+        TextView title = text(allApps ? "All Apps Icon Preview" : "Home Icon Preview", 22, foreground());
         title.setTypeface(medium);
 
         TextView subtitle = text("Layered logos can be recolored. Complete artwork keeps its proportions and brand colors.", 18, muted());
@@ -6770,7 +7503,7 @@ public final class MainActivity extends Activity {
 
         String[] samplePkgs = findSampleIconPackages();
         final ImageView[] sampleViews = new ImageView[samplePkgs.length];
-        int sampleIconSize = Math.round(px(120) * iconSizeScale());
+        int sampleIconSize = Math.round(px(120) * iconSizeScale(allApps));
 
         LinearLayout sampleLine=null;
         for (int i = 0; i < samplePkgs.length; i++) {
@@ -6797,12 +7530,11 @@ public final class MainActivity extends Activity {
         }
 
         Runnable refreshPreview = () -> {
-            IconStylingEngine.Config cfg = iconConfig();
             for (int i = 0; i < samplePkgs.length; i++) {
                 Drawable raw = catalog.artwork(samplePkgs[i], true).drawable;
                 if (raw == null) raw = catalog.artwork(samplePkgs[i], false).drawable;
                 if (raw != null) {
-                    sampleViews[i].setImageDrawable(IconStylingEngine.getStyledIcon(this, samplePkgs[i], raw, sampleIconSize, sampleIconSize, iconConfig(samplePkgs[i])));
+                    sampleViews[i].setImageDrawable(IconStylingEngine.getStyledIcon(this, samplePkgs[i], raw, sampleIconSize, sampleIconSize, iconConfig(samplePkgs[i], allApps)));
                 }
             }
         };
@@ -6826,7 +7558,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < styleKeys.length; i++) {
             final String k = styleKeys[i];
             Button btn = button(styleLabels[i], () -> {
-                store.set("icon_style", k);
+                store.set(sk(allApps, "icon_style"), k);
                 IconStylingEngine.clearCache();
                 refreshPreview.run();
                 rebuildContentInPlace();
@@ -6841,7 +7573,7 @@ public final class MainActivity extends Activity {
         box.addView(btnRow2, new LinearLayout.LayoutParams(-1, -2));
         box.addView(btnRow3,new LinearLayout.LayoutParams(-1,-2));
 
-        showBladePanel("App icons preview", box, "Done", () -> appIconsMenu(back), () -> appIconsMenu(back), null);
+        showBladePanel(allApps ? "All Apps icon preview" : "Home icon preview", box, "Done", () -> appIconsSectionMenu(allApps, back), () -> appIconsSectionMenu(allApps, back), null);
     }
 
     private String iconStyleDisplayName(String s) {
@@ -7023,30 +7755,52 @@ public final class MainActivity extends Activity {
         },()->showAppMenu(pkg));
     }
     private void focusGlowMenu(Runnable back) {
-        int rad=glowRadiusSetting();
-        String mode=store.value("glow_color_mode","auto");
-        int customHue=store.number("glow_custom_hue",190);
         menu("Focus glow",Arrays.asList(
-                "§GLOW PARAMETERS",
-                "Focus glow: "+onOff(store.flag("ambient_glow",false)),
+                "§BY PAGE SECTION",
+                "@home|Home screen glow\n"+glowSummary(false),
+                "@grid|All Apps glow\n"+glowSummary(true),
+                "§SHARED AMBIENT ROOM",
                 "Liquid room aura: "+onOff(store.flag("liquid_ambient_glow",true)),
                 "Living weather lighting: "+onOff(store.flag("living_weather_ambient",true)),
-                "Intensity: "+glowIntensity()+"%",
-                "Radius: "+rad+"px · "+glowRadiusName(rad),
-                "§GLOW COLOR",
-                "Color mode: "+glowColorModeName(),
-                "Custom color: "+glowHueName(customHue)+" ("+customHue+"°)",
-                "§RESET",
-                "Restore glow defaults"),
+                "§SYNC",
+                "Copy Home glow settings to All Apps"),
                 Arrays.asList(
                         null,
-                        ()->{store.setFlag("ambient_glow",!store.flag("ambient_glow",false));focusGlowMenu(back);},
+                        ()->focusGlowSectionMenu(false,()->focusGlowMenu(back)),
+                        ()->focusGlowSectionMenu(true,()->focusGlowMenu(back)),
+                        null,
                         ()->{store.setFlag("liquid_ambient_glow",!store.flag("liquid_ambient_glow",true));updateAmbientInPlace();focusGlowMenu(back);},
                         ()->{store.setFlag("living_weather_ambient",!store.flag("living_weather_ambient",true));updateAmbientInPlace();focusGlowMenu(back);},
-                        ()->glowSliderDialog(true,back),
-                        ()->glowSliderDialog(false,back),
                         null,
-                        ()->choice("Glow color mode",new String[]{
+                        ()->{
+                            copyHomeGlowToAllApps();
+                            rebuildContentInPlace();
+                            toast("All Apps glow synced to match Home");
+                            focusGlowMenu(back);
+                        }),back);
+    }
+    private void focusGlowSectionMenu(boolean allApps,Runnable back) {
+        int rad=glowRadiusSetting(allApps);
+        String mode=store.value(sk(allApps,"glow_color_mode"),"auto");
+        int customHue=store.number(sk(allApps,"glow_custom_hue"),190);
+        String title=allApps?"All Apps focus glow":"Home focus glow";
+        menu(title,Arrays.asList(
+                "§GLOW PARAMETERS",
+                "Focus glow: "+onOff(ambientGlowEnabled(allApps)),
+                "Intensity: "+glowIntensity(allApps)+"%",
+                "Radius: "+rad+"px · "+glowRadiusName(rad),
+                "§GLOW COLOR",
+                "Color mode: "+glowColorModeName(allApps),
+                "Custom color: "+glowHueName(customHue)+" ("+customHue+"°)",
+                "§RESET",
+                allApps?"Restore All Apps glow defaults":"Restore Home glow defaults"),
+                Arrays.asList(
+                        null,
+                        ()->{store.setFlag(sk(allApps,"ambient_glow"),!ambientGlowEnabled(allApps));rebuildContentInPlace();focusGlowSectionMenu(allApps,back);},
+                        ()->glowSliderDialog(allApps,true,back),
+                        ()->glowSliderDialog(allApps,false,back),
+                        null,
+                        ()->choice(allApps?"All Apps glow color":"Home glow color",new String[]{
                                 "App icon · Automatically matches each app's brand color",
                                 "Wallpaper / Theme · Uses your menu accent color",
                                 "Pure white · Crisp icy glass halo",
@@ -7054,87 +7808,110 @@ public final class MainActivity extends Activity {
                                 "accent".equals(mode)?1:"white".equals(mode)?2:"custom".equals(mode)?3:0,
                                 idx->{
                                     String picked=new String[]{"auto","accent","white","custom"}[idx];
-                                    store.set("glow_color_mode",picked);
-                                    if("custom".equals(picked)) glowCustomColorMenu(back);
-                                },()->focusGlowMenu(back)),
-                        ()->glowCustomColorMenu(back),
+                                    store.set(sk(allApps,"glow_color_mode"),picked);
+                                    rebuildContentInPlace();
+                                    if("custom".equals(picked)) glowCustomColorMenu(allApps,back);
+                                },()->focusGlowSectionMenu(allApps,back)),
+                        ()->glowCustomColorMenu(allApps,back),
                         null,
                         ()->{
-                            store.setFlag("ambient_glow",false);
-                            store.setFlag("liquid_ambient_glow",true);
-                            store.setFlag("living_weather_ambient",true);
-                            store.setNumber("glow_intensity",10);
-                            store.setNumber("glow_radius",20);
-                            store.set("glow_color_mode","auto");
-                            updateAmbientInPlace();
-                            toast("Focus glow restored to defaults");
-                            focusGlowMenu(back);
+                            store.setFlag(sk(allApps,"ambient_glow"),false);
+                            store.setNumber(sk(allApps,"glow_intensity"),10);
+                            store.setNumber(sk(allApps,"glow_radius"),20);
+                            store.set(sk(allApps,"glow_color_mode"),"auto");
+                            rebuildContentInPlace();
+                            toast((allApps?"All Apps":"Home")+" glow defaults restored");
+                            focusGlowSectionMenu(allApps,back);
                         }),back);
     }
     private void focusMotionMenu(Runnable back) {
-        String style=focusMotionStyle();
-        String glass=focusGlassStyle();
-        int zoomIdx=focusZoomMode();
-        menu("Focus motion",Arrays.asList(
+        List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
+        add(labels,actions,"§SELECT PAGE SECTION",null);
+        add(labels,actions,"@home|Home focus & border\n"+focusMotionSummary(false),()->focusMotionSectionMenu(false,()->focusMotionMenu(back)));
+        add(labels,actions,"@grid|All Apps focus & border\n"+focusMotionSummary(true),()->focusMotionSectionMenu(true,()->focusMotionMenu(back)));
+        add(labels,actions,"§SYNC",null);
+        add(labels,actions,"Copy Home focus settings to All Apps",()->{
+            copyHomeFocusToAllApps();
+            rebuildContentInPlace();
+            toast("All Apps focus settings synced to match Home");
+            focusMotionMenu(back);
+        });
+        menu("Focus motion & border",labels,actions,back);
+    }
+    private void focusMotionSectionMenu(boolean allApps,Runnable back) {
+        String glass=focusGlassStyle(allApps);
+        int zoomIdx=focusZoomMode(allApps);
+        String title=allApps?"All Apps focus & border":"Home focus & border";
+        menu(title,Arrays.asList(
                 "§SPRING & GLIDE",
-                "Motion style: "+focusMotionStyleName(),
-                "Glide speed: "+focusSpringSpeed()+"%",
-                "Kinetic momentum: "+onOff(store.flag("focus_kinetic_momentum",true)),
-                "§LENS & DEPTH",
-                "Glass lens: "+focusGlassStyleName(),
-                "Tile zoom: "+focusZoomName(),
-                "Inner icon parallax: "+onOff(store.flag("focus_parallax",true)),
-                "Sliding app labels: "+onOff(store.flag("focus_slide_labels",true)),
+                "Motion style: "+focusMotionStyleName(allApps),
+                "Glide speed: "+focusSpringSpeed(allApps)+"%",
+                "Kinetic momentum: "+onOff(store.flag(sk(allApps,"focus_kinetic_momentum"),true)),
+                "§BORDER & LENS",
+                "Focus border: "+focusBorderFitName(allApps),
+                "Glass lens: "+focusGlassStyleName(allApps),
+                "Tile zoom: "+focusZoomName(allApps),
+                "Inner icon parallax: "+onOff(store.flag(sk(allApps,"focus_parallax"),true)),
+                "Sliding app labels: "+onOff(store.flag(sk(allApps,"focus_slide_labels"),true)),
                 "§RESET",
-                "Restore motion defaults"),
+                allApps?"Restore All Apps focus defaults":"Restore Home focus defaults"),
                 Arrays.asList(
                         null,
-                        ()->choice("Motion style",new String[]{
+                        ()->choice(allApps?"All Apps motion style":"Home motion style",new String[]{
                                 "Liquid spring · CleanYourTV glide with subtle cushion",
                                 "Crisp glide · Travelling focus with zero bounce",
                                 "Classic · Stationary per-tile fade",
                                 "Soft lift · Gentle rise without bounce",
                                 "Magnetic · Stretching highlight that catches up",
                                 "Instant · Immediate focus without movement"},
-                                motionStyleIndex(),
+                                motionStyleIndex(allApps),
                                 idx->{
-                                    store.set("focus_motion_style",new String[]{"liquid","crisp","classic","soft","magnetic","instant"}[idx]);
-                                },()->focusMotionMenu(back)),
-                        ()->focusSpeedSliderDialog(back),
-                        ()->{store.setFlag("focus_kinetic_momentum",!store.flag("focus_kinetic_momentum",true));focusMotionMenu(back);},
+                                    store.set(sk(allApps,"focus_motion_style"),new String[]{"liquid","crisp","classic","soft","magnetic","instant"}[idx]);
+                                    rebuildContentInPlace();
+                                    previewFocusBorderOnStage(allApps);
+                                },()->{ hideActivePreviewStages(); focusMotionSectionMenu(allApps,back); }),
+                        ()->focusSpeedSliderDialog(allApps,back),
+                        ()->{store.setFlag(sk(allApps,"focus_kinetic_momentum"),!store.flag(sk(allApps,"focus_kinetic_momentum"),true));focusMotionSectionMenu(allApps,back);},
                         null,
-                        ()->choice("Glass lens",new String[]{
+                        ()->focusBorderFitChoice(allApps,()->focusMotionSectionMenu(allApps,back)),
+                        ()->choice(allApps?"All Apps glass lens":"Home glass lens",new String[]{
                                 "Specular glass · Translucent top sheen + luminous rim",
                                 "Clean rim · Crisp glowing border only",
                                 "Glow only · Pure backlight halo without a border"},
                                 "rim".equals(glass)?1:"none".equals(glass)?2:0,
                                 idx->{
-                                    store.set("focus_glass_style",new String[]{"full","rim","none"}[idx]);
-                                },()->focusMotionMenu(back)),
-                        ()->choice("Tile zoom",new String[]{
+                                    store.set(sk(allApps,"focus_glass_style"),new String[]{"full","rim","none"}[idx]);
+                                    rebuildContentInPlace();
+                                    previewFocusBorderOnStage(allApps);
+                                },()->{ hideActivePreviewStages(); focusMotionSectionMenu(allApps,back); }),
+                        ()->choice(allApps?"All Apps tile zoom":"Home tile zoom",new String[]{
                                 "Subtle · 1.06x gentle lift",
                                 "Balanced · 1.12x CleanYourTV zoom",
                                 "Bold · 1.17x dramatic pop"},
                                 zoomIdx,
                                 idx->{
-                                    store.setNumber("focus_zoom_mode",idx);
-                                },()->focusMotionMenu(back)),
-                        ()->{store.setFlag("focus_parallax",!store.flag("focus_parallax",true));focusMotionMenu(back);},
-                        ()->{store.setFlag("focus_slide_labels",!store.flag("focus_slide_labels",true));focusMotionMenu(back);},
+                                    store.setNumber(sk(allApps,"focus_zoom_mode"),idx);
+                                    rebuildContentInPlace();
+                                    previewFocusBorderOnStage(allApps);
+                                },()->{ hideActivePreviewStages(); focusMotionSectionMenu(allApps,back); }),
+                        ()->{store.setFlag(sk(allApps,"focus_parallax"),!store.flag(sk(allApps,"focus_parallax"),true));focusMotionSectionMenu(allApps,back);},
+                        ()->{store.setFlag(sk(allApps,"focus_slide_labels"),!store.flag(sk(allApps,"focus_slide_labels"),true));focusMotionSectionMenu(allApps,back);},
                         null,
                         ()->{
-                            store.set("focus_motion_style","liquid");
-                            store.setNumber("focus_spring_speed",100);
-                            store.set("focus_glass_style","full");
-                            store.setNumber("focus_zoom_mode",1);
-                            store.setFlag("focus_parallax",true);
-                            store.setFlag("focus_kinetic_momentum",true);
-                            store.setFlag("focus_slide_labels",true);
-                            toast("Focus motion restored to defaults");
-                            focusMotionMenu(back);
+                            store.set(sk(allApps,"focus_motion_style"),"liquid");
+                            store.setNumber(sk(allApps,"focus_spring_speed"),100);
+                            store.set(sk(allApps,"focus_glass_style"),"full");
+                            store.set(sk(allApps,"focus_border_fit"),"spaced");
+                            store.setNumber(sk(allApps,"focus_zoom_mode"),1);
+                            store.setFlag(sk(allApps,"focus_parallax"),true);
+                            store.setFlag(sk(allApps,"focus_kinetic_momentum"),true);
+                            store.setFlag(sk(allApps,"focus_slide_labels"),true);
+                            rebuildContentInPlace();
+                            toast((allApps?"All Apps":"Home")+" focus defaults restored");
+                            focusMotionSectionMenu(allApps,back);
                         }),back);
     }
-    private void focusSpeedSliderDialog(Runnable back) {
+    private void focusSpeedSliderDialog(boolean allApps,Runnable back) {
         if(previewSpringStage!=null) { previewSpringStage.stop(); previewSpringStage=null; }
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
         TextView value=text("",22,foreground());value.setTypeface(medium);box.addView(value);
@@ -7144,8 +7921,8 @@ public final class MainActivity extends Activity {
         List<String> favs=favorites();
         final String pkgA=!favs.isEmpty()?favs.get(0):"";
         final String pkgB=favs.size()>1?favs.get(1):pkgA;
-        final int colA=resolveGlowColor(pkgA)!=0?resolveGlowColor(pkgA):0xFFFF1744;
-        final int colB=resolveGlowColor(pkgB)!=0?resolveGlowColor(pkgB):0xFF00E5FF;
+        final int colA=resolveGlowColor(pkgA,allApps)!=0?resolveGlowColor(pkgA,allApps):0xFFFF1744;
+        final int colB=resolveGlowColor(pkgB,allApps)!=0?resolveGlowColor(pkgB,allApps):0xFF00E5FF;
 
         FrameLayout outer=new FrameLayout(this);
         outer.setClipChildren(false);outer.setClipToPadding(false);
@@ -7163,12 +7940,12 @@ public final class MainActivity extends Activity {
             FrameLayout slot=new FrameLayout(this);
             slot.setClipToOutline(true);
             slot.setOutlineProvider(new android.view.ViewOutlineProvider() {
-                @Override public void getOutline(View v,android.graphics.Outline o) { o.setOval(0,0,v.getWidth(),v.getHeight()); }
+                @Override public void getOutline(View v,android.graphics.Outline o) { applyIconShapeOutline(v,o,allApps); }
             });
             slot.setBackground(glassSurface(true,false,false,cols[i]));
             if(!pkgs[i].isEmpty()) {
                 ImageView iv=new ImageView(this);iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-                iv.setImageDrawable(styledIconDrawable(pkgs[i],catalog.artwork(pkgs[i],true).drawable,iconSz,iconSz));
+                iv.setImageDrawable(styledIconDrawable(pkgs[i],catalog.artwork(pkgs[i],true).drawable,iconSz,iconSz,allApps));
                 slot.addView(iv,new FrameLayout.LayoutParams(-1,-1));
             }
             LinearLayout.LayoutParams slp=new LinearLayout.LayoutParams(iconSz,iconSz);
@@ -7176,7 +7953,7 @@ public final class MainActivity extends Activity {
             pair.addView(slot,slp);
             slots[i]=slot;
         }
-        final SpringStage stage=new SpringStage(pair,true);
+        final SpringStage stage=new SpringStage(pair,true,allApps);
         previewSpringStage=stage;
         outer.addView(stage.host,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
         LinearLayout.LayoutParams op=new LinearLayout.LayoutParams(-1,px(220));op.topMargin=px(16);op.bottomMargin=px(16);
@@ -7185,7 +7962,7 @@ public final class MainActivity extends Activity {
         SeekBar slider=new SeekBar(this);
         slider.setFocusableInTouchMode(true);
         slider.setMax(100);
-        slider.setProgress(focusSpringSpeed()-50);
+        slider.setProgress(focusSpringSpeed(allApps)-50);
         slider.setKeyProgressIncrement(5);
         int uiAccent=store.flag("contrast")?accent():colA;
         slider.setProgressTintList(android.content.res.ColorStateList.valueOf(uiAccent));
@@ -7211,25 +7988,25 @@ public final class MainActivity extends Activity {
             if(destroyed || previewSpringStage!=stage || !stage.host.isAttachedToWindow()) return;
             int idx=ping[0]%2;
             int other=1-idx;
-            float z=focusZoomScale(false);
-            slots[idx].animate().scaleX(z).scaleY(z).translationY(focusLift()).setInterpolator("liquid".equals(focusMotionStyle())?liquidOvershoot:crispDecel).setDuration(focusDuration(220)).start();
+            float z=focusZoomScale(false,allApps);
+            slots[idx].animate().scaleX(z).scaleY(z).translationY(focusLift(allApps)).setInterpolator("liquid".equals(focusMotionStyle(allApps))?liquidOvershoot:crispDecel).setDuration(focusDuration(220,allApps)).start();
             slots[other].animate().scaleX(1f).scaleY(1f).translationY(0f).setInterpolator(crispDecel).setDuration(170).start();
-            if(springFocusActive())stage.commitTarget(slots[idx],iconSz,iconSz,idx==0?colA:colB);else stage.hideImmediate();
+            if(springFocusActive(allApps))stage.commitTarget(slots[idx],iconSz,iconSz,idx==0?colA:colB);else stage.hideImmediate();
             ping[0]++;
             handler.postDelayed(ticker[0],1150);
         };
         outer.postDelayed(ticker[0],180);
 
-        showBladePanel("Glide speed",box,"Save",()->{
+        showBladePanel(allApps?"All Apps glide speed":"Home glide speed",box,"Save",()->{
             int sp=slider.getProgress()+50;
-            store.setNumber("focus_spring_speed",sp);
+            store.setNumber(sk(allApps,"focus_spring_speed"),sp);
             stage.stop(); previewSpringStage=null;
-            focusMotionMenu(back);
-        },()->{ stage.stop(); previewSpringStage=null; focusMotionMenu(back); },slider);
+            focusMotionSectionMenu(allApps,back);
+        },()->{ stage.stop(); previewSpringStage=null; focusMotionSectionMenu(allApps,back); },slider);
     }
-    private void glowCustomColorMenu(Runnable back) {
-        int curHue=store.number("glow_custom_hue",190);
-        boolean isCustom="custom".equals(store.value("glow_color_mode","auto"));
+    private void glowCustomColorMenu(boolean allApps,Runnable back) {
+        int curHue=store.number(sk(allApps,"glow_custom_hue"),190);
+        boolean isCustom="custom".equals(store.value(sk(allApps,"glow_color_mode"),"auto"));
         int[] presetHues={190,225,275,355,28,145,315};
         String[] presetNames={
                 "Electric cyan · Cool neon blue",
@@ -7241,20 +8018,21 @@ public final class MainActivity extends Activity {
                 "Magenta · Neon rose"};
         List<String> labels=new ArrayList<>(); List<Runnable> actions=new ArrayList<>();
         add(labels,actions,"§CUSTOM HUE SLIDER",null);
-        add(labels,actions,"Fine-tune hue: "+curHue+"° ("+glowHueName(curHue)+")",()->glowHueSliderDialog(back));
+        add(labels,actions,"Fine-tune hue: "+curHue+"° ("+glowHueName(curHue)+")",()->glowHueSliderDialog(allApps,back));
         add(labels,actions,"§COLOR PRESETS",null);
         for(int i=0;i<presetHues.length;i++) {
             final int h=presetHues[i];
             boolean checked=isCustom && Math.abs(curHue-h)<=4;
             add(labels,actions,(checked?"✓ ":"○ ")+presetNames[i],()->{
-                store.set("glow_color_mode","custom");
-                store.setNumber("glow_custom_hue",h);
-                focusGlowMenu(back);
+                store.set(sk(allApps,"glow_color_mode"),"custom");
+                store.setNumber(sk(allApps,"glow_custom_hue"),h);
+                rebuildContentInPlace();
+                focusGlowSectionMenu(allApps,back);
             });
         }
-        menu("Custom glow color",labels,actions,()->focusGlowMenu(back));
+        menu(allApps?"All Apps glow color":"Home glow color",labels,actions,()->focusGlowSectionMenu(allApps,back));
     }
-    private FrameLayout buildGlowPreviewStage(View[] outGlow,FrameLayout[] outIcon,int sampleColor) {
+    private FrameLayout buildGlowPreviewStage(boolean allApps,View[] outGlow,FrameLayout[] outIcon,int sampleColor) {
         FrameLayout stage=new FrameLayout(this);
         stage.setClipChildren(false);stage.setClipToPadding(false);
         stage.setBackground(shapeRadius(0xFF0E131D,0x1FFFFFFF,1,18));
@@ -7266,37 +8044,37 @@ public final class MainActivity extends Activity {
         FrameLayout pic=new FrameLayout(this);
         pic.setClipToOutline(true);
         pic.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            @Override public void getOutline(View v,android.graphics.Outline o) { o.setOval(0,0,v.getWidth(),v.getHeight()); }
+            @Override public void getOutline(View v,android.graphics.Outline o) { applyIconShapeOutline(v,o,allApps); }
         });
         pic.setBackground(glassSurface(true,false,true,sampleColor));
         if(!samplePkg.isEmpty()) {
             ImageView iv=new ImageView(this);iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
-            iv.setImageDrawable(styledIconDrawable(samplePkg,catalog.artwork(samplePkg,true).drawable,iconSize,iconSize));
+            iv.setImageDrawable(styledIconDrawable(samplePkg,catalog.artwork(samplePkg,true).drawable,iconSize,iconSize,allApps));
             pic.addView(iv,new FrameLayout.LayoutParams(-1,-1));
         }
         outIcon[0]=pic;
         stage.addView(pic,new FrameLayout.LayoutParams(iconSize,iconSize,Gravity.CENTER));
         return stage;
     }
-    private void glowSliderDialog(boolean isIntensity,Runnable back) {
+    private void glowSliderDialog(boolean allApps,boolean isIntensity,Runnable back) {
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
         TextView value=text("",22,foreground());value.setTypeface(medium);box.addView(value);
         TextView hint=text("Use Left / Right on D-pad to preview live.",18,muted());
         LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(-1,-2);hp.topMargin=px(4);box.addView(hint,hp);
 
         String samplePkg=lastFocus!=null&&byPackage.containsKey(lastFocus)?lastFocus:(!favorites().isEmpty()?favorites().get(0):"");
-        final int previewColor=resolveGlowColor(samplePkg)!=0?resolveGlowColor(samplePkg):0xFF00E5FF;
+        final int previewColor=resolveGlowColor(samplePkg,allApps)!=0?resolveGlowColor(samplePkg,allApps):0xFF00E5FF;
         View[] glowHolder={null}; FrameLayout[] iconHolder={null};
-        FrameLayout stage=buildGlowPreviewStage(glowHolder,iconHolder,previewColor);
+        FrameLayout stage=buildGlowPreviewStage(allApps,glowHolder,iconHolder,previewColor);
         LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,px(250));sp.topMargin=px(16);sp.bottomMargin=px(16);
         box.addView(stage,sp);
 
         SeekBar slider=new SeekBar(this);
         slider.setFocusableInTouchMode(true);
         if(isIntensity) {
-            slider.setMax(100); slider.setProgress(glowIntensity()); slider.setKeyProgressIncrement(5);
+            slider.setMax(100); slider.setProgress(glowIntensity(allApps)); slider.setKeyProgressIncrement(5);
         } else {
-            slider.setMax(76); slider.setProgress(glowRadiusSetting()-20); slider.setKeyProgressIncrement(4);
+            slider.setMax(76); slider.setProgress(glowRadiusSetting(allApps)-20); slider.setKeyProgressIncrement(4);
         }
         int uiAccent=store.flag("contrast")?accent():previewColor;
         slider.setProgressTintList(android.content.res.ColorStateList.valueOf(uiAccent));
@@ -7305,8 +8083,8 @@ public final class MainActivity extends Activity {
 
         final int iconSize=px(116);
         Runnable update=()->{
-            int curInt=isIntensity?slider.getProgress():glowIntensity();
-            int curRad=isIntensity?glowRadiusSetting():(slider.getProgress()+20);
+            int curInt=isIntensity?slider.getProgress():glowIntensity(allApps);
+            int curRad=isIntensity?glowRadiusSetting(allApps):(slider.getProgress()+20);
             if(isIntensity) value.setText("Intensity · "+curInt+"%");
             else value.setText("Radius · "+curRad+"px ("+glowRadiusName(curRad)+")");
             int spread=px(Math.round(curRad*0.85f));
@@ -7321,22 +8099,22 @@ public final class MainActivity extends Activity {
         });
         update.run();
         showBladePanel(isIntensity?"Glow intensity":"Glow radius",box,"Save",()->{
-            if(isIntensity) store.setNumber("glow_intensity",slider.getProgress());
-            else store.setNumber("glow_radius",slider.getProgress()+20);
-            store.setFlag("ambient_glow",false);
-            focusGlowMenu(back);
-        },()->focusGlowMenu(back),slider);
+            if(isIntensity) store.setNumber(sk(allApps,"glow_intensity"),slider.getProgress());
+            else store.setNumber(sk(allApps,"glow_radius"),slider.getProgress()+20);
+            rebuildContentInPlace();
+            focusGlowSectionMenu(allApps,back);
+        },()->focusGlowSectionMenu(allApps,back),slider);
     }
-    private void glowHueSliderDialog(Runnable back) {
+    private void glowHueSliderDialog(boolean allApps,Runnable back) {
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
         TextView value=text("",22,foreground());value.setTypeface(medium);box.addView(value);
         TextView hint=text("Sweep across all 360° colors with Left / Right.",18,muted());
         LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(-1,-2);hp.topMargin=px(4);box.addView(hint,hp);
 
-        int startHue=store.number("glow_custom_hue",190);
+        int startHue=store.number(sk(allApps,"glow_custom_hue"),190);
         int startCol=Color.HSVToColor(new float[]{startHue,0.88f,1f});
         View[] glowHolder={null}; FrameLayout[] iconHolder={null};
-        FrameLayout stage=buildGlowPreviewStage(glowHolder,iconHolder,startCol);
+        FrameLayout stage=buildGlowPreviewStage(allApps,glowHolder,iconHolder,startCol);
         LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,px(250));sp.topMargin=px(16);sp.bottomMargin=px(16);
         box.addView(stage,sp);
 
@@ -7346,13 +8124,13 @@ public final class MainActivity extends Activity {
         box.addView(slider,new LinearLayout.LayoutParams(-1,px(60)));
 
         final int iconSize=px(116);
-        final int spread=px(Math.round(glowRadiusSetting()*0.85f));
+        final int spread=px(Math.round(glowRadiusSetting(allApps)*0.85f));
         glowHolder[0].setLayoutParams(new FrameLayout.LayoutParams(iconSize+spread*2,iconSize+spread*2,Gravity.CENTER));
         Runnable update=()->{
             int hue=slider.getProgress();
             int col=Color.HSVToColor(new float[]{hue,0.88f,1f});
             value.setText(glowHueName(hue)+" · "+hue+"°");
-            glowHolder[0].setBackground(iconGlowDrawable(col,true,iconSize/2f,spread,glowIntensity()));
+            glowHolder[0].setBackground(iconGlowDrawable(col,true,iconSize/2f,spread,glowIntensity(allApps)));
             iconHolder[0].setBackground(glassSurface(true,false,true,col));
             slider.setProgressTintList(android.content.res.ColorStateList.valueOf(col));
             slider.setThumbTintList(android.content.res.ColorStateList.valueOf(col));
@@ -7364,11 +8142,11 @@ public final class MainActivity extends Activity {
         });
         update.run();
         showBladePanel("Custom glow hue",box,"Save",()->{
-            store.set("glow_color_mode","custom");
-            store.setNumber("glow_custom_hue",slider.getProgress());
-            store.setFlag("ambient_glow",false);
-            focusGlowMenu(back);
-        },()->glowCustomColorMenu(back),slider);
+            store.set(sk(allApps,"glow_color_mode"),"custom");
+            store.setNumber(sk(allApps,"glow_custom_hue"),slider.getProgress());
+            rebuildContentInPlace();
+            focusGlowSectionMenu(allApps,back);
+        },()->glowCustomColorMenu(allApps,back),slider);
     }
     private void colorIntensityDialog(){
         LinearLayout box=new LinearLayout(this);box.setOrientation(LinearLayout.VERTICAL);
@@ -7511,6 +8289,7 @@ public final class MainActivity extends Activity {
         sb.append("\"iconStyle\":\"").append(jsonEscape(store.value("icon_style","brand"))).append("\",");
         sb.append("\"iconShape\":\"").append(jsonEscape(store.value("icon_shape","circle"))).append("\",");
         sb.append("\"iconSize\":").append(store.number("icon_size_pct",100)).append(',');
+        sb.append("\"focusBorderFit\":\"").append(jsonEscape(focusBorderFit())).append("\",");
         sb.append("\"clockStyle\":\"").append(jsonEscape(store.value("clock_style","modern"))).append("\",");
         sb.append("\"soundPack\":\"").append(jsonEscape(sfx!=null?sfx.pack():store.value("ui_sounds_pack","wood"))).append("\",");
         sb.append("\"ambientGlow\":").append(store.flag("ambient_glow",false)).append(',');
@@ -10054,6 +10833,7 @@ public final class MainActivity extends Activity {
     }
 
     private void closeBlade() {
+        hideActivePreviewStages();
         stopScreensaverStagePreview();
         stopQuickSettingsStagePreview();
         screensaverPreviewBackTarget=null;
@@ -10575,12 +11355,7 @@ public final class MainActivity extends Activity {
         iconView.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
             public void getOutline(View view, android.graphics.Outline outline) {
-                String shape = store.value("icon_shape", "circle");
-                if ("circle".equals(shape)) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
-                } else {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), px(12));
-                }
+                applyIconShapeOutline(view, outline);
             }
         });
         header.addView(iconView, new LinearLayout.LayoutParams(iconSz, iconSz));
@@ -10797,12 +11572,7 @@ public final class MainActivity extends Activity {
         iconView.setOutlineProvider(new android.view.ViewOutlineProvider() {
             @Override
             public void getOutline(View view, android.graphics.Outline outline) {
-                String shape = store.value("icon_shape", "circle");
-                if ("circle".equals(shape)) {
-                    outline.setOval(0, 0, view.getWidth(), view.getHeight());
-                } else {
-                    outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), px(12));
-                }
+                applyIconShapeOutline(view, outline);
             }
         });
         header.addView(iconView, new LinearLayout.LayoutParams(iconSz, iconSz));
