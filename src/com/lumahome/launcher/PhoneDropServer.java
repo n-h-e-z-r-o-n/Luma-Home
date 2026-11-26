@@ -7,6 +7,9 @@ import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.net.Uri;
+import android.net.nsd.NsdManager;
+import android.net.nsd.NsdServiceInfo;
+import android.net.wifi.WifiManager;
 import android.os.Handler;
 import android.os.Looper;
 
@@ -19,9 +22,11 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -46,6 +51,9 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 final class PhoneDropServer {
     static final int MAX_GALLERY_ITEMS = 30;
+    private static final String MDNS_GROUP_IP = "224.0.0.251";
+    private static final int MDNS_PORT = 5353;
+    private static final int MAX_SLOTS = 12;
     private static final int MAX_UPLOAD_BYTES = 15 * 1024 * 1024;
     private static final String TOKEN_CHARS = "abcdefghjkmnpqrstuvwxyz23456789";
 
@@ -55,6 +63,7 @@ final class PhoneDropServer {
         void onWallpaperSelected(String fileUri);
         void onWallpaperDeleted(String fileUri);
         void onSlideshowChanged(int minutes);
+        default void onIdentityChanged() {}
         default String onStudioStateRequested() { return "{}"; }
         default String onStudioAction(Map<String, String> params) { return "{\"ok\":false,\"error\":\"Not supported\"}"; }
     }
@@ -63,7 +72,9 @@ final class PhoneDropServer {
     private final LauncherStore store;
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private final Listener listener;
-    private final String token;
+    private volatile int tvSlot = 0;
+    private volatile String token = "Luma";
+    private volatile String mdnsHostname = "luma-tv.local";
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean phoneSeen = new AtomicBoolean(false);
     private final AtomicInteger sessionUploads = new AtomicInteger(0);
@@ -98,16 +109,48 @@ final class PhoneDropServer {
     }
 
     private ServerSocket serverSocket;
-    private String lanIp;
-    private int boundPort;
+    private volatile String lanIp;
+    private volatile int boundPort;
+    private NsdManager nsdManager;
+    private NsdManager.RegistrationListener nsdListener;
+    private MulticastSocket mdnsSocket;
+    private WifiManager.MulticastLock multicastLock;
+    private volatile boolean mdnsRunning;
 
     PhoneDropServer(Context context, LauncherStore store, Listener listener) {
         this.context = context.getApplicationContext();
         this.store = store;
         this.listener = listener;
-        String saved=store.value("phone_drop_token", "");
-        if(saved.length()<24){saved=randomToken(32);store.set("phone_drop_token",saved);}
-        this.token = saved;
+        applySlot(0, false);
+    }
+
+    private static String slotToken(int slot) {
+        return slot <= 0 ? "Luma" : ("Luma" + slot);
+    }
+
+    private static String slotMdnsHost(int slot) {
+        return slot <= 0 ? "luma-tv.local" : ("luma-tv-" + slot + ".local");
+    }
+
+    private static String slotServiceName(int slot) {
+        return slot <= 0 ? "Luma Home" : ("Luma Home " + slot);
+    }
+
+    private void applySlot(int slot, boolean notifyUi) {
+        int clamped = Math.max(0, Math.min(MAX_SLOTS, slot));
+        boolean changed = (clamped != this.tvSlot);
+        this.tvSlot = clamped;
+        this.token = slotToken(clamped);
+        this.mdnsHostname = slotMdnsHost(clamped);
+        if (changed && notifyUi) {
+            stopNsdRegistration();
+            startNsdRegistration();
+            uiHandler.post(listener::onIdentityChanged);
+        }
+    }
+
+    String getCleanCode() {
+        return token;
     }
 
     boolean start() {
@@ -127,11 +170,15 @@ final class PhoneDropServer {
         if (serverSocket == null) return false;
         running.set(true);
         pool.execute(this::acceptLoop);
+        startNsdRegistration();
+        startMdnsResponder();
         return true;
     }
 
     void stop() {
         running.set(false);
+        stopMdnsResponder();
+        stopNsdRegistration();
         if (serverSocket != null) {
             try { serverSocket.close(); } catch (IOException ignored) {}
             serverSocket = null;
@@ -143,20 +190,359 @@ final class PhoneDropServer {
         return running.get() && serverSocket != null && !serverSocket.isClosed();
     }
 
+    boolean isPhoneConnected() {
+        return phoneSeen.get();
+    }
+
     boolean refreshAddress() {
-        String current=findLanIpv4();
-        boolean changed=!java.util.Objects.equals(current,lanIp);
-        lanIp=current;
+        String current = findLanIpv4();
+        boolean changed = !java.util.Objects.equals(current, lanIp);
+        lanIp = current;
+        if (changed && current != null && running.get()) {
+            pool.execute(() -> broadcastMdnsRecord(120));
+        }
         return changed;
     }
 
     String getUrl() {
-        if(lanIp==null) return "";
+        if (lanIp == null) return "";
         return "http://" + lanIp + ":" + boundPort + "/?t=" + token;
     }
 
     String getDisplayAddress() {
-        return lanIp + ":" + boundPort;
+        return lanIp == null ? "" : (lanIp + ":" + boundPort);
+    }
+
+    String getMdnsDisplayAddress() {
+        return (lanIp == null || boundPort <= 0) ? "" : (mdnsHostname + ":" + boundPort);
+    }
+
+    String getMdnsUrl() {
+        if (lanIp == null || boundPort <= 0) return "";
+        return "http://" + mdnsHostname + ":" + boundPort + "/?t=" + token;
+    }
+
+    private void startNsdRegistration() {
+        try {
+            NsdManager mgr = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
+            if (mgr == null || boundPort <= 0) return;
+            NsdServiceInfo info = new NsdServiceInfo();
+            info.setServiceName(slotServiceName(tvSlot));
+            info.setServiceType("_http._tcp.");
+            info.setPort(boundPort);
+            NsdManager.RegistrationListener reg = new NsdManager.RegistrationListener() {
+                @Override public void onServiceRegistered(NsdServiceInfo si) {}
+                @Override public void onRegistrationFailed(NsdServiceInfo si, int err) {}
+                @Override public void onServiceUnregistered(NsdServiceInfo si) {}
+                @Override public void onUnregistrationFailed(NsdServiceInfo si, int err) {}
+            };
+            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, reg);
+            nsdManager = mgr;
+            nsdListener = reg;
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopNsdRegistration() {
+        try {
+            if (nsdManager != null && nsdListener != null) {
+                nsdManager.unregisterService(nsdListener);
+            }
+        } catch (Throwable ignored) {}
+        nsdListener = null;
+        nsdManager = null;
+    }
+
+    private void startMdnsResponder() {
+        if (mdnsRunning) return;
+        mdnsRunning = true;
+        pool.execute(() -> {
+            try {
+                WifiManager wm = (WifiManager) context.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    WifiManager.MulticastLock lock = wm.createMulticastLock("LumaMdnsLock");
+                    lock.setReferenceCounted(false);
+                    lock.acquire();
+                    multicastLock = lock;
+                }
+            } catch (Throwable ignored) {}
+
+            try {
+                InetAddress group = InetAddress.getByName(MDNS_GROUP_IP);
+                MulticastSocket sock = new MulticastSocket(null);
+                sock.setReuseAddress(true);
+                sock.bind(new InetSocketAddress(MDNS_PORT));
+                sock.setTimeToLive(255);
+                sock.joinGroup(group);
+                mdnsSocket = sock;
+
+                // Probe network for other Luma Home TVs so multiple TVs claim Luma, Luma1, Luma2...
+                int freeSlot = probeFreeSlot(sock, group);
+                applySlot(freeSlot, true);
+
+                // Announce our claimed luma-tv[-N].local immediately
+                broadcastMdnsRecord(120);
+
+                byte[] buf = new byte[1536];
+                while (mdnsRunning && running.get() && !sock.isClosed()) {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    sock.receive(pkt);
+                    int len = pkt.getLength();
+                    if (len < 12) continue;
+                    int flags = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+                    boolean isResponse = (flags & 0x8000) != 0;
+
+                    if (isResponse) {
+                        // Peer collision check: if another TV answers with our exact mdnsHostname
+                        String peerIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                        if (peerIp != null && !peerIp.isEmpty() && !peerIp.equals(lanIp)) {
+                            String answeredName = extractFirstAResponseName(buf, len);
+                            if (mdnsHostname.equalsIgnoreCase(answeredName)
+                                    && lanIp != null && lanIp.compareTo(peerIp) > 0
+                                    && tvSlot < MAX_SLOTS) {
+                                applySlot(tvSlot + 1, true);
+                                broadcastMdnsRecord(120);
+                            }
+                        }
+                        continue;
+                    }
+
+                    int qdCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+                    if (qdCount <= 0 || qdCount > 32) continue;
+
+                    int pos = 12;
+                    boolean matched = false;
+                    boolean unicastRequested = false;
+                    for (int q = 0; q < qdCount && pos < len; q++) {
+                        StringBuilder qname = new StringBuilder();
+                        int nextPos = parseDnsName(buf, len, pos, qname, 0);
+                        if (nextPos < 0 || nextPos + 4 > len) break;
+                        int qtype = ((buf[nextPos] & 0xFF) << 8) | (buf[nextPos + 1] & 0xFF);
+                        int qclass = ((buf[nextPos + 2] & 0xFF) << 8) | (buf[nextPos + 3] & 0xFF);
+                        pos = nextPos + 4;
+                        if (mdnsHostname.equalsIgnoreCase(qname.toString()) && (qtype == 1 || qtype == 255)) {
+                            matched = true;
+                            if ((qclass & 0x8000) != 0) unicastRequested = true;
+                        }
+                    }
+                    if (matched) {
+                        byte[] resp = buildMdnsAResponse(mdnsHostname, lanIp, 120);
+                        if (resp != null) {
+                            InetAddress dest = unicastRequested ? pkt.getAddress() : group;
+                            int destPort = unicastRequested ? pkt.getPort() : MDNS_PORT;
+                            try {
+                                sock.send(new DatagramPacket(resp, resp.length, dest, destPort));
+                            } catch (IOException ignored) {}
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                mdnsRunning = false;
+            }
+        });
+    }
+
+    private int probeFreeSlot(MulticastSocket sock, InetAddress group) {
+        boolean[] occupied = new boolean[MAX_SLOTS + 1];
+        try {
+            int probeCount = Math.min(6, MAX_SLOTS);
+            for (int k = 0; k <= probeCount; k++) {
+                byte[] query = buildMdnsAQuery(slotMdnsHost(k));
+                if (query != null) {
+                    sock.send(new DatagramPacket(query, query.length, group, MDNS_PORT));
+                }
+            }
+            sock.setSoTimeout(80);
+            long deadline = System.currentTimeMillis() + 260L;
+            byte[] buf = new byte[1536];
+            while (mdnsRunning && running.get() && System.currentTimeMillis() < deadline) {
+                try {
+                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    sock.receive(pkt);
+                    int len = pkt.getLength();
+                    if (len < 12) continue;
+                    int flags = ((buf[2] & 0xFF) << 8) | (buf[3] & 0xFF);
+                    if ((flags & 0x8000) == 0) continue; // Only interested in responses from peers
+                    String peerIp = pkt.getAddress() != null ? pkt.getAddress().getHostAddress() : "";
+                    if (peerIp == null || peerIp.isEmpty() || peerIp.equals(lanIp)) continue;
+                    String ansName = extractFirstAResponseName(buf, len);
+                    if (ansName == null) continue;
+                    for (int k = 0; k <= MAX_SLOTS; k++) {
+                        if (slotMdnsHost(k).equalsIgnoreCase(ansName)) {
+                            occupied[k] = true;
+                            break;
+                        }
+                    }
+                } catch (java.net.SocketTimeoutException ignored) {
+                    // Continue until deadline
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            try { sock.setSoTimeout(0); } catch (Throwable ignored) {}
+        }
+        for (int k = 0; k <= MAX_SLOTS; k++) {
+            if (!occupied[k]) return k;
+        }
+        return 0;
+    }
+
+    private static byte[] buildMdnsAQuery(String hostName) {
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+            // ID=0, Flags=0 (Query), QD=1, AN=0, NS=0, AR=0
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x01);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            for (String label : hostName.split("\\.")) {
+                byte[] lb = label.getBytes(StandardCharsets.US_ASCII);
+                out.write(lb.length);
+                out.write(lb);
+            }
+            out.write(0x00);
+            // Type A (1), Class IN + QU (0x8001)
+            out.write(0x00); out.write(0x01);
+            out.write(0x80); out.write(0x01);
+            return out.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String extractFirstAResponseName(byte[] buf, int len) {
+        if (len < 12) return null;
+        int qdCount = ((buf[4] & 0xFF) << 8) | (buf[5] & 0xFF);
+        int anCount = ((buf[6] & 0xFF) << 8) | (buf[7] & 0xFF);
+        if (anCount <= 0 || anCount > 32) return null;
+        int pos = 12;
+        for (int q = 0; q < qdCount && pos < len; q++) {
+            int nextPos = parseDnsName(buf, len, pos, new StringBuilder(), 0);
+            if (nextPos < 0 || nextPos + 4 > len) return null;
+            pos = nextPos + 4;
+        }
+        for (int a = 0; a < anCount && pos < len; a++) {
+            StringBuilder name = new StringBuilder();
+            int nextPos = parseDnsName(buf, len, pos, name, 0);
+            if (nextPos < 0 || nextPos + 10 > len) return null;
+            int type = ((buf[nextPos] & 0xFF) << 8) | (buf[nextPos + 1] & 0xFF);
+            long ttl = ((long) (buf[nextPos + 4] & 0xFF) << 24)
+                    | ((long) (buf[nextPos + 5] & 0xFF) << 16)
+                    | ((long) (buf[nextPos + 6] & 0xFF) << 8)
+                    | (buf[nextPos + 7] & 0xFF);
+            int rdLen = ((buf[nextPos + 8] & 0xFF) << 8) | (buf[nextPos + 9] & 0xFF);
+            pos = nextPos + 10 + rdLen;
+            if (type == 1 && ttl > 0 && rdLen == 4) {
+                return name.toString();
+            }
+        }
+        return null;
+    }
+
+    private void broadcastMdnsRecord(int ttlSeconds) {
+        try {
+            MulticastSocket sock = mdnsSocket;
+            if (sock == null || sock.isClosed()) return;
+            byte[] resp = buildMdnsAResponse(mdnsHostname, lanIp, ttlSeconds);
+            if (resp == null) return;
+            InetAddress group = InetAddress.getByName(MDNS_GROUP_IP);
+            sock.send(new DatagramPacket(resp, resp.length, group, MDNS_PORT));
+        } catch (Throwable ignored) {}
+    }
+
+    private void stopMdnsResponder() {
+        mdnsRunning = false;
+        broadcastMdnsRecord(0); // RFC 6762 goodbye packet
+        try {
+            if (mdnsSocket != null) {
+                mdnsSocket.close();
+                mdnsSocket = null;
+            }
+        } catch (Throwable ignored) {}
+        try {
+            if (multicastLock != null && multicastLock.isHeld()) {
+                multicastLock.release();
+            }
+            multicastLock = null;
+        } catch (Throwable ignored) {}
+    }
+
+    private static int parseDnsName(byte[] buf, int len, int offset, StringBuilder out, int depth) {
+        if (depth > 8 || offset < 0 || offset >= len) return -1;
+        int pos = offset;
+        int endPos = -1;
+        while (pos < len) {
+            int labelLen = buf[pos] & 0xFF;
+            if (labelLen == 0) {
+                return endPos >= 0 ? endPos : (pos + 1);
+            }
+            if ((labelLen & 0xC0) == 0xC0) {
+                if (pos + 1 >= len) return -1;
+                int ptr = ((labelLen & 0x3F) << 8) | (buf[pos + 1] & 0xFF);
+                if (endPos < 0) endPos = pos + 2;
+                pos = ptr;
+                depth++;
+                if (depth > 8 || pos >= len) return -1;
+                continue;
+            }
+            pos++;
+            if (pos + labelLen > len) return -1;
+            if (out.length() > 0) out.append('.');
+            for (int i = 0; i < labelLen; i++) {
+                out.append((char) (buf[pos + i] & 0xFF));
+            }
+            pos += labelLen;
+        }
+        return -1;
+    }
+
+    private static byte[] buildMdnsAResponse(String hostName, String ipStr, int ttlSeconds) {
+        if (hostName == null || hostName.isEmpty() || ipStr == null || ipStr.isEmpty()) return null;
+        String[] octs = ipStr.split("\\.");
+        if (octs.length != 4) return null;
+        byte[] ipBytes = new byte[4];
+        try {
+            for (int i = 0; i < 4; i++) {
+                int v = Integer.parseInt(octs[i]);
+                if (v < 0 || v > 255) return null;
+                ipBytes[i] = (byte) v;
+            }
+        } catch (NumberFormatException e) {
+            return null;
+        }
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream(64);
+            // DNS Header: ID=0, Flags=0x8400 (Response + Authoritative), QD=0, AN=1, NS=0, AR=0
+            out.write(0x00); out.write(0x00);
+            out.write(0x84); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x01);
+            out.write(0x00); out.write(0x00);
+            out.write(0x00); out.write(0x00);
+            // QNAME: luma-tv[-N].local
+            for (String label : hostName.split("\\.")) {
+                byte[] lb = label.getBytes(StandardCharsets.US_ASCII);
+                out.write(lb.length);
+                out.write(lb);
+            }
+            out.write(0x00);
+            // Type A (1), Class IN + Cache-Flush (0x8001)
+            out.write(0x00); out.write(0x01);
+            out.write(0x80); out.write(0x01);
+            // TTL (4 bytes)
+            out.write((ttlSeconds >>> 24) & 0xFF);
+            out.write((ttlSeconds >>> 16) & 0xFF);
+            out.write((ttlSeconds >>> 8) & 0xFF);
+            out.write(ttlSeconds & 0xFF);
+            // RDLENGTH=4 + IPv4 bytes
+            out.write(0x00); out.write(0x04);
+            out.write(ipBytes);
+            return out.toByteArray();
+        } catch (IOException e) {
+            return null;
+        }
     }
 
     static File wallpapersDir(Context context) {
@@ -241,17 +627,32 @@ final class PhoneDropServer {
                 return;
             }
 
-            if (!token.equals(params.get("t"))) {
+            if ("OPTIONS".equals(method)) {
+                sendBytesCors(rawOut, "204 No Content", "text/plain; charset=utf-8", new byte[0], "no-store");
+                return;
+            }
+
+            if (!token.equalsIgnoreCase(params.get("t"))) {
                 byte[] msg = ("<!doctype html><html><body style='background:#0B101A;color:#fff;font-family:sans-serif;"
-                        + "padding:32px;text-align:center'><h2>Session Expired</h2>"
+                        + "padding:32px;text-align:center'><h2>Luma TV Not Matched</h2>"
                         + "<p style='color:#9aa4b2'>Please scan the current QR code shown on your Luma Home TV screen.</p>"
                         + "</body></html>").getBytes(StandardCharsets.UTF_8);
-                sendBytes(rawOut, "403 Forbidden", "text/html; charset=utf-8", msg, null);
+                sendBytesCors(rawOut, "403 Forbidden", "text/html; charset=utf-8", msg, "no-store");
                 return;
             }
 
             if (phoneSeen.compareAndSet(false, true)) {
                 uiHandler.post(listener::onPhoneConnected);
+            }
+
+            if ("GET".equals(method) && "/api/ping".equals(path)) {
+                String pingJson = "{\"ok\":true,\"app\":\"luma-home\",\"code\":\"" + escapeJson(token)
+                        + "\",\"ip\":\"" + escapeJson(lanIp != null ? lanIp : "")
+                        + "\",\"port\":" + boundPort
+                        + ",\"mdns\":\"" + escapeJson(mdnsHostname) + "\"}";
+                sendBytesCors(rawOut, "200 OK", "application/json; charset=utf-8",
+                        pingJson.getBytes(StandardCharsets.UTF_8), "no-store");
+                return;
             }
 
             if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
@@ -556,11 +957,25 @@ final class PhoneDropServer {
     }
 
     private static void sendBytes(OutputStream out, String status, String contentType, byte[] body, String cache) throws IOException {
-        StringBuilder hdr = new StringBuilder(256);
+        sendBytesInternal(out, status, contentType, body, cache, false);
+    }
+
+    private static void sendBytesCors(OutputStream out, String status, String contentType, byte[] body, String cache) throws IOException {
+        sendBytesInternal(out, status, contentType, body, cache, true);
+    }
+
+    private static void sendBytesInternal(OutputStream out, String status, String contentType, byte[] body, String cache, boolean cors) throws IOException {
+        StringBuilder hdr = new StringBuilder(320);
         hdr.append("HTTP/1.1 ").append(status).append("\r\n");
         hdr.append("Content-Type: ").append(contentType).append("\r\n");
         hdr.append("Content-Length: ").append(body.length).append("\r\n");
         if (cache != null) hdr.append("Cache-Control: ").append(cache).append("\r\n");
+        if (cors) {
+            hdr.append("Access-Control-Allow-Origin: *\r\n");
+            hdr.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+            hdr.append("Access-Control-Allow-Headers: Content-Type\r\n");
+            hdr.append("Access-Control-Allow-Private-Network: true\r\n");
+        }
         hdr.append("Connection: close\r\n\r\n");
         out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
         if (body.length > 0) out.write(body);
@@ -597,182 +1012,298 @@ final class PhoneDropServer {
     }
 
     private String buildWebAppHtml() {
-        int[] size=wallpaperSize();
+        int[] size = wallpaperSize();
         return "<!doctype html>\n"
             + "<html lang='en'><head><meta charset='utf-8'>\n"
             + "<meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover'>\n"
-            + "<meta name='theme-color' content='#070A12'>\n"
-            + "<title>Luma Home · Phone Studio</title>\n"
+            + "<meta name='theme-color' content='#F5F5F7'>\n"
+            + "<title>Luma Studio</title>\n"
             + "<style>\n"
+            + ":root{\n"
+            + "  --bg:#F5F5F7; --card:#FFFFFF; --subtle:#F2F2F7; --track:#E5E5EA;\n"
+            + "  --ink:#1D1D1F; --ink2:#6E6E73; --ink3:#86868B;\n"
+            + "  --accent:#0071E3; --accent-soft:rgba(0,113,227,.10); --accent-ring:rgba(0,113,227,.26);\n"
+            + "  --green:#34C759; --green-soft:rgba(52,199,89,.12); --amber:#FF9F0A; --red:#FF3B30;\n"
+            + "  --line:rgba(0,0,0,.07); --shadow:0 2px 14px rgba(0,0,0,.045),0 1px 2px rgba(0,0,0,.03);\n"
+            + "}\n"
             + "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}\n"
-            + "body{margin:0;min-height:100vh;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;\n"
-            + "  background:radial-gradient(circle at 50% 0%,#1e293b 0%,#080d1a 50%,#03060d 100%);color:#f3f6fc;padding:18px 14px 64px;-webkit-font-smoothing:antialiased}\n"
-            + ".wrap{max-width:500px;margin:0 auto}\n"
-            + ".header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}\n"
-            + ".badge{display:inline-flex;align-items:center;gap:8px;padding:6px 14px;border-radius:99px;\n"
-            + "  background:rgba(16,185,129,.14);border:1px solid rgba(52,211,153,.35);color:#6ee7b7;font-size:12px;font-weight:600}\n"
-            + ".dot{width:8px;height:8px;border-radius:50%;background:#34d399;box-shadow:0 0 10px #34d399;animation:pulse 2s infinite}\n"
-            + "@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.5;transform:scale(.85)}}\n"
-            + "h1{margin:10px 0 4px;font-size:26px;font-weight:700;letter-spacing:-.02em}\n"
-            + ".sub{margin:0 0 16px;color:#94a3b8;font-size:13.5px;line-height:1.45}\n"
-            + ".tabs{display:flex;gap:6px;padding:5px;border-radius:18px;background:rgba(15,23,42,.78);border:1px solid rgba(255,255,255,.12);margin-bottom:16px;position:sticky;top:10px;z-index:30;backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px)}\n"
-            + ".tab{flex:1;padding:11px 6px;border-radius:13px;border:none;background:transparent;color:#94a3b8;font-size:13px;font-weight:700;cursor:pointer;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
-            + ".tab.on{background:linear-gradient(180deg,rgba(56,189,248,.26),rgba(56,189,248,.12));color:#fff;box-shadow:0 4px 14px rgba(0,0,0,.35),inset 0 1px 0 rgba(125,211,252,.5)}\n"
-            + ".pane{display:none}.pane.on{display:block}\n"
-            + ".glass{background:linear-gradient(180deg,rgba(255,255,255,.09),rgba(255,255,255,.03));\n"
-            + "  border:1px solid rgba(255,255,255,.14);border-radius:22px;padding:18px;margin-bottom:16px;\n"
-            + "  box-shadow:0 16px 38px rgba(0,0,0,.42),inset 0 1px 0 rgba(255,255,255,.2);backdrop-filter:blur(24px);-webkit-backdrop-filter:blur(24px)}\n"
-            + ".seg-label{font-size:11.5px;font-weight:700;letter-spacing:.08em;color:#8fa0b8;text-transform:uppercase;margin-bottom:10px;display:flex;justify-content:space-between;align-items:center}\n"
-            + ".seg-val{color:#7dd3fc;font-weight:700;text-transform:none;letter-spacing:0}\n"
-            + ".seg{display:flex;gap:8px;margin-bottom:14px}\n"
-            + ".seg button{flex:1;padding:10px 8px;border-radius:12px;border:1px solid rgba(255,255,255,.14);\n"
-            + "  background:rgba(255,255,255,.05);color:#cbd5e1;font-size:12.5px;font-weight:600;cursor:pointer;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
-            + ".seg button:active,.pill:active,.scene-btn:active,.drop-btn:active,.mini-btn:active{transform:scale(.96)}\n"
-            + ".seg button.on{background:linear-gradient(180deg,rgba(56,189,248,.28),rgba(56,189,248,.12));\n"
-            + "  border-color:rgba(125,211,252,.75);color:#fff;box-shadow:0 0 16px rgba(56,189,248,.22)}\n"
-            + ".scene-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px}\n"
-            + ".scene-btn{text-align:left;padding:13px;border-radius:15px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.05);color:#f1f5f9;cursor:pointer;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
-            + ".scene-btn.on{border-color:#34d399;background:linear-gradient(180deg,rgba(16,185,129,.24),rgba(16,185,129,.08));box-shadow:0 0 18px rgba(16,185,129,.25)}\n"
-            + ".scene-t{font-size:14px;font-weight:700;margin-bottom:3px;display:flex;align-items:center;justify-content:space-between}\n"
-            + ".scene-d{font-size:11.5px;color:#94a3b8;line-height:1.3}\n"
-            + ".pills{display:flex;flex-wrap:wrap;gap:8px}\n"
-            + ".pill{padding:8px 12px;border-radius:12px;border:1px solid rgba(255,255,255,.14);\n"
-            + "  background:rgba(255,255,255,.05);color:#cbd5e1;font-size:12.5px;font-weight:600;cursor:pointer;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
-            + ".pill.on{background:rgba(56,189,248,.24);border-color:#7dd3fc;color:#fff;box-shadow:0 0 12px rgba(56,189,248,.2)}\n"
-            + ".slider-row{margin-top:14px}\n"
-            + "input[type=range]{width:100%;accent-color:#38bdf8;height:6px;border-radius:99px;background:rgba(255,255,255,.12);outline:none}\n"
-            + ".toggle-row{display:flex;align-items:center;justify-content:space-between;padding:11px 0;border-bottom:1px solid rgba(255,255,255,.07)}\n"
-            + ".toggle-row:last-child{border-bottom:none;padding-bottom:0}\n"
-            + ".toggle-lbl{font-size:14px;font-weight:600;color:#e2e8f0}\n"
-            + ".toggle-sub{font-size:11.5px;color:#8fa0b8;margin-top:2px}\n"
-            + ".switch{position:relative;display:inline-block;width:50px;height:29px;flex-shrink:0}\n"
+            + "html,body{margin:0;padding:0;width:100%;max-width:100%;overflow-x:hidden;background:var(--bg);color:var(--ink);\n"
+            + "  font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','SF Pro Text','Segoe UI',Roboto,Helvetica,Arial,sans-serif;\n"
+            + "  -webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale}\n"
+            + "body{min-height:100vh;padding-bottom:76px}\n"
+            + ".topbar{position:sticky;top:0;z-index:40;background:rgba(245,245,247,.86);backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px);\n"
+            + "  border-bottom:1px solid var(--line);padding:12px 14px 10px}\n"
+            + ".topbar-in{max-width:520px;margin:0 auto;width:100%}\n"
+            + ".brand-row{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:11px}\n"
+            + ".brand{display:flex;align-items:center;gap:10px;min-width:0;flex:1}\n"
+            + ".brand-mark{width:34px;height:34px;border-radius:10px;background:linear-gradient(145deg,#1D1D1F,#3A3A3C);color:#fff;\n"
+            + "  display:flex;align-items:center;justify-content:center;box-shadow:0 4px 10px rgba(0,0,0,.14);flex-shrink:0}\n"
+            + ".brand-t{font-size:17.5px;font-weight:700;letter-spacing:-.025em;line-height:1.15;color:var(--ink)}\n"
+            + ".brand-s{font-size:12px;color:var(--ink2);font-weight:500;margin-top:1px;display:flex;align-items:center;gap:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n"
+            + ".top-actions{display:flex;align-items:center;gap:6px;flex-shrink:0}\n"
+            + ".badge{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;border-radius:99px;\n"
+            + "  background:var(--card);border:1px solid var(--line);color:var(--ink);font-size:12px;font-weight:600;\n"
+            + "  box-shadow:0 1px 3px rgba(0,0,0,.04);transition:.2s;cursor:default;white-space:nowrap}\n"
+            + ".badge.warn{background:#FFF8EB;border-color:rgba(255,159,10,.35);color:#9A5B00}\n"
+            + ".badge.err{background:#FFF2F1;border-color:rgba(255,59,48,.35);color:#C62828;cursor:pointer}\n"
+            + ".dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 0 3px var(--green-soft);animation:pulse 2.2s infinite}\n"
+            + ".badge.warn .dot{background:var(--amber);box-shadow:0 0 0 3px rgba(255,159,10,.18)}\n"
+            + ".badge.err .dot{background:var(--red);box-shadow:0 0 0 3px rgba(255,59,48,.16);animation:none}\n"
+            + "@keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.55;transform:scale(.88)}}\n"
+            + ".mdns-btn{display:none;align-items:center;gap:4px;padding:5px 9px;border-radius:99px;border:1px solid var(--accent-ring);\n"
+            + "  background:var(--accent-soft);color:var(--accent);font-size:11px;font-weight:600;text-decoration:none;white-space:nowrap}\n"
+            + ".tabs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:3px;padding:3px;border-radius:12px;background:#E8E8ED;width:100%}\n"
+            + ".tab{display:flex;align-items:center;justify-content:center;gap:5px;padding:8px 4px;border-radius:9.5px;border:none;min-width:0;\n"
+            + "  background:transparent;color:var(--ink2);font-size:12.5px;font-weight:600;cursor:pointer;transition:.2s cubic-bezier(.4,0,.2,1);white-space:nowrap}\n"
+            + ".tab svg{width:14px;height:14px;opacity:.72;transition:.2s;flex-shrink:0}\n"
+            + ".tab.on{background:var(--card);color:var(--ink);box-shadow:0 2px 6px rgba(0,0,0,.09),0 1px 1px rgba(0,0,0,.04)}\n"
+            + ".tab.on svg{opacity:1;color:var(--accent)}\n"
+            + ".wrap{max-width:520px;width:100%;margin:0 auto;padding:14px 14px 0}\n"
+            + ".pane{display:none;animation:fadeIn .2s ease}.pane.on{display:block}\n"
+            + "@keyframes fadeIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}\n"
+            + ".reconn{display:none;margin-bottom:16px;padding:14px 16px;border-radius:18px;background:var(--card);\n"
+            + "  border:1px solid rgba(255,159,10,.38);box-shadow:var(--shadow)}\n"
+            + ".reconn.show{display:block}\n"
+            + ".reconn-top{display:flex;align-items:center;justify-content:space-between;gap:12px}\n"
+            + ".reconn-t{font-size:14px;font-weight:700;color:var(--ink)}\n"
+            + ".reconn-s{font-size:12.5px;color:var(--ink2);margin-top:2px;line-height:1.35}\n"
+            + ".reconn-btn{padding:8px 14px;border-radius:99px;border:none;background:var(--accent);color:#fff;\n"
+            + "  font-size:12.5px;font-weight:600;cursor:pointer;flex-shrink:0}\n"
+            + ".reconn-btn:disabled{opacity:.55}\n"
+            + ".reconn-bar{height:4px;border-radius:99px;background:var(--track);overflow:hidden;margin-top:11px}\n"
+            + ".reconn-fg{height:100%;width:0%;background:linear-gradient(90deg,var(--amber),var(--accent),var(--green));transition:width .18s}\n"
+            + ".sec-hdr{display:flex;align-items:baseline;justify-content:space-between;padding:0 6px;margin:20px 0 8px}\n"
+            + ".sec-hdr:first-child{margin-top:2px}\n"
+            + ".sec-title{font-size:11.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--ink3)}\n"
+            + ".sec-meta{font-size:12px;font-weight:600;color:var(--accent)}\n"
+            + ".studio-card{background:var(--card);border-radius:20px;padding:15px;border:1px solid var(--line);box-shadow:var(--shadow);width:100%;min-width:0}\n"
+            + ".sub-label{font-size:12px;font-weight:600;color:var(--ink2);margin:14px 0 8px;display:flex;justify-content:space-between;align-items:center}\n"
+            + ".sub-label:first-child{margin-top:0}\n"
+            + ".sub-val{font-variant-numeric:tabular-nums;color:var(--accent);font-weight:700}\n"
+            + ".divider{height:1px;background:var(--line);margin:14px 0}\n"
+            + ".scene-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px;width:100%}\n"
+            + ".scene-btn{position:relative;text-align:left;padding:12px;border-radius:16px;border:1.5px solid var(--line);min-width:0;\n"
+            + "  background:#FAFAFC;color:var(--ink);cursor:pointer;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
+            + ".scene-btn:active,.pill:active,.seg button:active,.shape-btn:active,.drop-btn:active,.mini-btn:active,.act-btn:active{transform:scale(.97)}\n"
+            + ".scene-btn.on{background:#FFFFFF;border-color:var(--accent);box-shadow:0 4px 16px rgba(0,113,227,.14)}\n"
+            + ".scene-swatch{width:100%;height:24px;border-radius:8px;margin-bottom:9px;position:relative;overflow:hidden;border:1px solid rgba(0,0,0,.06)}\n"
+            + ".sw-day{background:linear-gradient(135deg,#60A5FA 0%,#FDE68A 62%,#FB923C 100%)}\n"
+            + ".sw-cin{background:linear-gradient(135deg,#0B0E17 0%,#1E293B 65%,#334155 100%)}\n"
+            + ".sw-stu{background:linear-gradient(135deg,#7C2D12 0%,#D97706 58%,#FDE68A 100%)}\n"
+            + ".sw-cyb{background:linear-gradient(135deg,#1E1B4B 0%,#0284C7 55%,#38BDF8 100%)}\n"
+            + ".scene-check{position:absolute;top:9px;right:9px;width:20px;height:20px;border-radius:50%;background:var(--accent);color:#fff;\n"
+            + "  display:none;align-items:center;justify-content:center;font-size:11px;font-weight:700;box-shadow:0 2px 6px rgba(0,113,227,.35)}\n"
+            + ".scene-btn.on .scene-check{display:flex}\n"
+            + ".scene-t{font-size:14px;font-weight:700;letter-spacing:-.015em;margin-bottom:2px;color:var(--ink)}\n"
+            + ".scene-d{font-size:11px;color:var(--ink2);line-height:1.35}\n"
+            + ".btn-row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:12px;width:100%}\n"
+            + ".act-btn{display:flex;align-items:center;justify-content:center;gap:6px;padding:10px 10px;border-radius:12px;min-width:0;\n"
+            + "  border:1px solid var(--line);background:var(--subtle);color:var(--ink);font-size:12.5px;font-weight:600;cursor:pointer;transition:.16s;white-space:nowrap}\n"
+            + ".act-btn.primary{background:var(--accent);border-color:transparent;color:#fff}\n"
+            + ".seg{display:flex;gap:3px;padding:3px;border-radius:11px;background:var(--subtle);width:100%}\n"
+            + ".seg button{flex:1;min-width:0;padding:8px 4px;border-radius:8.5px;border:none;background:transparent;color:var(--ink2);\n"
+            + "  font-size:12px;font-weight:600;cursor:pointer;transition:.18s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\n"
+            + ".seg button.on{background:var(--card);color:var(--ink);box-shadow:0 1px 5px rgba(0,0,0,.09)}\n"
+            + ".pills{display:flex;flex-wrap:wrap;gap:7px}\n"
+            + ".pill{display:inline-flex;align-items:center;gap:6px;padding:7px 11.5px;border-radius:99px;\n"
+            + "  border:1px solid var(--line);background:var(--subtle);color:var(--ink);font-size:12.5px;font-weight:600;cursor:pointer;transition:.16s}\n"
+            + ".pill.on{background:var(--accent);border-color:var(--accent);color:#fff;box-shadow:0 3px 10px rgba(0,113,227,.24)}\n"
+            + ".pdot{width:9px;height:9px;border-radius:50%;flex-shrink:0;border:1px solid rgba(0,0,0,.12)}\n"
+            + ".pill.on .pdot{border-color:rgba(255,255,255,.7)}\n"
+            + ".shape-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;width:100%}\n"
+            + ".shape-btn{display:flex;align-items:center;gap:5px;padding:8px 7px;border-radius:11px;border:1px solid var(--line);min-width:0;width:100%;\n"
+            + "  background:#FAFAFC;color:var(--ink);font-size:11.5px;font-weight:600;cursor:pointer;transition:.16s}\n"
+            + ".shape-btn svg{width:15px;height:15px;flex-shrink:0;color:var(--ink2)}\n"
+            + ".shape-btn span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}\n"
+            + ".shape-btn.on{background:var(--accent-soft);border-color:var(--accent);color:var(--accent)}\n"
+            + ".shape-btn.on svg{color:var(--accent)}\n"
+            + ".slider-wrap{padding:4px 0 2px}\n"
+            + "input[type=range]{-webkit-appearance:none;appearance:none;width:100%;height:5px;border-radius:99px;background:var(--track);outline:none}\n"
+            + "input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:24px;height:24px;border-radius:50%;\n"
+            + "  background:#fff;border:1px solid rgba(0,0,0,.1);box-shadow:0 2px 8px rgba(0,0,0,.20);cursor:pointer}\n"
+            + ".toggle-row{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 0;border-bottom:1px solid var(--line)}\n"
+            + ".toggle-row > div:first-child{min-width:0;flex:1}\n"
+            + ".toggle-row:first-child{padding-top:2px}\n"
+            + ".toggle-row:last-child{border-bottom:none;padding-bottom:2px}\n"
+            + ".toggle-lbl{font-size:14.5px;font-weight:600;color:var(--ink);letter-spacing:-.01em}\n"
+            + ".toggle-sub{font-size:12px;color:var(--ink2);margin-top:2px;line-height:1.3}\n"
+            + ".switch{position:relative;display:inline-block;width:51px;height:31px;flex-shrink:0}\n"
             + ".switch input{opacity:0;width:0;height:0}\n"
-            + ".slider{position:absolute;cursor:pointer;top:0;left:0;right:0;bottom:0;background:rgba(255,255,255,.14);border-radius:29px;transition:.22s cubic-bezier(.4,0,.2,1);border:1px solid rgba(255,255,255,.15)}\n"
-            + ".slider:before{position:absolute;content:'';height:23px;width:23px;left:2px;bottom:2px;background:#fff;border-radius:50%;transition:.22s cubic-bezier(.4,0,.2,1);box-shadow:0 2px 8px rgba(0,0,0,.45)}\n"
-            + "input:checked + .slider{background:linear-gradient(135deg,#10b981,#059669);border-color:#34d399;box-shadow:0 0 14px rgba(16,185,129,.35)}\n"
-            + "input:checked + .slider:before{transform:translateX(21px)}\n"
-            + ".drop-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;\n"
-            + "  padding:26px 16px;border-radius:20px;border:1.5px dashed rgba(125,211,252,.55);\n"
-            + "  background:linear-gradient(180deg,rgba(56,189,248,.16),rgba(56,189,248,.05));color:#fff;\n"
-            + "  cursor:pointer;text-align:center;transition:.18s cubic-bezier(.4,0,.2,1)}\n"
-            + ".drop-icon{font-size:32px;margin-bottom:6px}\n"
-            + ".drop-title{font-size:16px;font-weight:700;margin-bottom:4px}\n"
-            + ".drop-hint{font-size:12px;color:#9cc2db;line-height:1.35}\n"
+            + ".slider{position:absolute;cursor:pointer;inset:0;background:#E5E5EA;border-radius:31px;transition:.24s cubic-bezier(.4,0,.2,1)}\n"
+            + ".slider:before{position:absolute;content:'';height:27px;width:27px;left:2px;bottom:2px;background:#fff;border-radius:50%;\n"
+            + "  transition:.24s cubic-bezier(.4,0,.2,1);box-shadow:0 2px 6px rgba(0,0,0,.18),0 0 1px rgba(0,0,0,.08)}\n"
+            + "input:checked + .slider{background:var(--green)}\n"
+            + "input:checked + .slider:before{transform:translateX(20px)}\n"
+            + ".snd-group{margin-top:11px}\n"
+            + ".snd-group:first-of-type{margin-top:4px}\n"
+            + ".snd-cat{font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--ink3);margin-bottom:6px}\n"
+            + ".drop-btn{display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;margin-top:14px;\n"
+            + "  padding:28px 18px;border-radius:18px;border:1.5px dashed rgba(0,113,227,.34);background:#F8FBFF;\n"
+            + "  color:var(--ink);cursor:pointer;text-align:center;transition:.18s}\n"
+            + ".drop-btn:hover{background:#F0F7FF;border-color:var(--accent)}\n"
+            + ".drop-badge{width:48px;height:48px;border-radius:14px;background:var(--accent-soft);color:var(--accent);\n"
+            + "  display:flex;align-items:center;justify-content:center;margin-bottom:10px}\n"
+            + ".drop-title{font-size:16px;font-weight:700;letter-spacing:-.015em;color:var(--ink)}\n"
+            + ".drop-hint{font-size:12.5px;color:var(--ink2);margin-top:4px;line-height:1.4}\n"
             + ".prog{display:none;margin-top:14px}\n"
-            + ".bar-bg{height:8px;border-radius:99px;background:rgba(255,255,255,.1);overflow:hidden}\n"
-            + ".bar-fg{height:100%;width:0%;background:linear-gradient(90deg,#38bdf8,#34d399);transition:width .2s}\n"
-            + ".prog-txt{font-size:13px;color:#bae6fd;margin-top:7px;text-align:center;font-weight:500}\n"
-            + ".grid{display:grid;grid-template-columns:repeat(2,1fr);gap:10px;margin-top:10px}\n"
-            + ".card{position:relative;aspect-ratio:16/9;border-radius:14px;overflow:hidden;\n"
-            + "  border:2px solid rgba(255,255,255,.12);background:#111827;cursor:pointer;transition:.18s}\n"
+            + ".bar-bg{height:6px;border-radius:99px;background:var(--track);overflow:hidden}\n"
+            + ".bar-fg{height:100%;width:0%;background:linear-gradient(90deg,var(--accent),var(--green));transition:width .2s}\n"
+            + ".prog-txt{font-size:12.5px;color:var(--ink2);margin-top:7px;text-align:center;font-weight:600}\n"
+            + ".grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:4px;width:100%}\n"
+            + ".card{position:relative;aspect-ratio:16/9;border-radius:14px;overflow:hidden;border:2px solid transparent;\n"
+            + "  background:var(--subtle);cursor:pointer;transition:.18s;box-shadow:0 2px 8px rgba(0,0,0,.07)}\n"
             + ".card:active{transform:scale(.97)}\n"
-            + ".card.active{border-color:#34d399;box-shadow:0 0 18px rgba(52,211,153,.4)}\n"
+            + ".card.active{border-color:var(--accent);box-shadow:0 4px 16px rgba(0,113,227,.22)}\n"
             + ".card img{width:100%;height:100%;object-fit:cover;display:block}\n"
-            + ".live-tag{position:absolute;left:7px;bottom:7px;padding:3px 8px;border-radius:7px;\n"
-            + "  background:rgba(6,78,59,.92);border:1px solid #34d399;color:#a7f3d0;font-size:10.5px;font-weight:700}\n"
-            + ".del-btn{position:absolute;top:6px;right:6px;width:28px;height:28px;border-radius:50%;border:none;\n"
-            + "  background:rgba(15,23,42,.85);color:#f8fafc;font-size:16px;line-height:28px;text-align:center;cursor:pointer}\n"
-            + ".empty{color:#7c8aa0;font-size:13.5px;text-align:center;padding:16px 0 6px}\n"
-            + ".app-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.07)}\n"
-            + ".app-row:last-child{border-bottom:none}\n"
-            + ".app-name{font-size:14px;font-weight:600;color:#f1f5f9;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}\n"
-            + ".app-btns{display:flex;gap:5px}\n"
-            + ".mini-btn{padding:6px 10px;border-radius:9px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.06);color:#e2e8f0;font-size:12px;font-weight:600;cursor:pointer}\n"
-            + ".mini-btn.pin{border-color:rgba(52,211,153,.5);background:rgba(16,185,129,.18);color:#6ee7b7}\n"
-            + ".inp-row{display:flex;gap:8px;margin-top:8px}\n"
-            + ".inp{flex:1;padding:11px 13px;border-radius:12px;border:1px solid rgba(255,255,255,.18);background:rgba(15,23,42,.7);color:#fff;font-size:14px}\n"
-            + ".toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);padding:11px 20px;border-radius:99px;\n"
-            + "  background:rgba(15,23,42,.95);border:1px solid rgba(125,211,252,.5);color:#fff;font-size:13.5px;\n"
-            + "  font-weight:600;box-shadow:0 12px 28px rgba(0,0,0,.55);opacity:0;pointer-events:none;transition:opacity .22s;z-index:99}\n"
-            + ".toast.show{opacity:1}\n"
+            + ".live-tag{position:absolute;left:7px;bottom:7px;padding:3px 9px;border-radius:99px;\n"
+            + "  background:rgba(255,255,255,.92);backdrop-filter:blur(8px);color:var(--ink);font-size:10.5px;font-weight:700;\n"
+            + "  box-shadow:0 2px 8px rgba(0,0,0,.18)}\n"
+            + ".del-btn{position:absolute;top:6px;right:6px;width:26px;height:26px;border-radius:50%;border:none;\n"
+            + "  background:rgba(29,29,31,.72);backdrop-filter:blur(6px);color:#fff;font-size:15px;line-height:26px;text-align:center;cursor:pointer}\n"
+            + ".empty{color:var(--ink3);font-size:13.5px;text-align:center;padding:20px 8px 10px;line-height:1.45}\n"
+            + ".inp-row{display:flex;gap:8px}\n"
+            + ".inp{flex:1;padding:11px 14px;border-radius:12px;border:1px solid var(--line);background:var(--subtle);\n"
+            + "  color:var(--ink);font-size:14px;outline:none;transition:.18s}\n"
+            + ".inp:focus{background:#fff;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}\n"
+            + ".app-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:11px 0;border-bottom:1px solid var(--line)}\n"
+            + ".app-row:first-child{padding-top:2px}\n"
+            + ".app-row:last-child{border-bottom:none;padding-bottom:2px}\n"
+            + ".app-name{font-size:14.5px;font-weight:600;color:var(--ink);flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;\n"
+            + "  display:flex;align-items:center;gap:7px}\n"
+            + ".pin-dot{width:7px;height:7px;border-radius:50%;background:var(--accent);flex-shrink:0}\n"
+            + ".app-btns{display:flex;gap:5px;flex-shrink:0}\n"
+            + ".mini-btn{padding:6px 10px;border-radius:9px;border:1px solid var(--line);background:var(--subtle);\n"
+            + "  color:var(--ink);font-size:12px;font-weight:600;cursor:pointer;transition:.15s}\n"
+            + ".mini-btn.pin{border-color:transparent;background:var(--accent-soft);color:var(--accent)}\n"
+            + ".mini-btn.primary{border-color:transparent;background:var(--accent);color:#fff;padding:0 16px;border-radius:12px;font-size:13.5px}\n"
+            + ".toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(8px);padding:11px 20px;border-radius:99px;\n"
+            + "  background:rgba(29,29,31,.92);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);color:#fff;font-size:13.5px;\n"
+            + "  font-weight:600;box-shadow:0 12px 28px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:.22s cubic-bezier(.4,0,.2,1);z-index:99;white-space:nowrap}\n"
+            + ".toast.show{opacity:1;transform:translateX(-50%) translateY(0)}\n"
             + "</style></head><body>\n"
-            + "<div class='wrap'>\n"
-            + "  <div class='header'>\n"
-            + "    <div class='badge'><span class='dot'></span>Connected to Luma TV · Live Studio</div>\n"
+            + "<div class='topbar'><div class='topbar-in'>\n"
+            + "  <div class='brand-row'>\n"
+            + "    <div class='brand'>\n"
+            + "      <div class='brand-mark'><svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2z'/></svg></div>\n"
+            + "      <div><div class='brand-t'>Luma Studio</div><div class='brand-s'><span>" + escapeJson(token) + "</span><span>·</span><span>Live TV Control</span></div></div>\n"
+            + "    </div>\n"
+            + "    <div class='top-actions'>\n"
+            + "      <a id='mdnsBtn' class='mdns-btn' href='#'>" + escapeJson(mdnsHostname) + " ↗</a>\n"
+            + "      <div id='connBadge' class='badge' onclick='if(this.classList.contains(\"err\"))findTvOnNetwork(true)'><span class='dot'></span><span id='connTxt'>Live</span></div>\n"
+            + "    </div>\n"
             + "  </div>\n"
-            + "  <h1>Luma Phone Studio</h1>\n"
-            + "  <p class='sub'>Real-time wireless remote control for living-room scenes, glass optics, themes, apps & wallpapers.</p>\n"
             + "  <div class='tabs'>\n"
-            + "    <button id='tabBtn0' class='tab on' onclick='switchTab(0)'>✨ Customize</button>\n"
-            + "    <button id='tabBtn1' class='tab' onclick='switchTab(1)'>🖼️ Wallpapers</button>\n"
-            + "    <button id='tabBtn2' class='tab' onclick='switchTab(2)'>📺 Apps & City</button>\n"
+            + "    <button id='tabBtn0' class='tab on' onclick='switchTab(0)'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='3'/><path d='M12 2v3m0 14v3M4.93 4.93l2.12 2.12m9.9 9.9l2.12 2.12M2 12h3m14 0h3M4.93 19.07l2.12-2.12m9.9-9.9l2.12-2.12'/></svg>Studio</button>\n"
+            + "    <button id='tabBtn1' class='tab' onclick='switchTab(1)'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='5' width='18' height='14' rx='3'/><circle cx='8.5' cy='10.5' r='1.5'/><path d='M21 16l-5-5-7 7'/></svg>Wallpapers</button>\n"
+            + "    <button id='tabBtn2' class='tab' onclick='switchTab(2)'><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect x='3' y='3' width='7' height='7' rx='2'/><rect x='14' y='3' width='7' height='7' rx='2'/><rect x='3' y='14' width='7' height='7' rx='2'/><rect x='14' y='14' width='7' height='7' rx='2'/></svg>Apps &amp; TV</button>\n"
+            + "  </div>\n"
+            + "</div></div>\n"
+            + "<div class='wrap'>\n"
+            + "  <div id='reconnBox' class='reconn'>\n"
+            + "    <div class='reconn-top'>\n"
+            + "      <div><div id='reconnTitle' class='reconn-t'>Connection to TV lost</div><div id='reconnSub' class='reconn-s'>Tap Find TV to scan your local Wi-Fi automatically.</div></div>\n"
+            + "      <button id='reconnBtn' class='reconn-btn' onclick='findTvOnNetwork(true)'>Find TV</button>\n"
+            + "    </div>\n"
+            + "    <div class='reconn-bar'><div id='reconnFg' class='reconn-fg'></div></div>\n"
             + "  </div>\n"
             + "  <div id='pane0' class='pane on'>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'><span>Living-Room Scenes</span><span id='sceneActiveLbl' class='seg-val'></span></div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Living-Room Scenes</span><span id='sceneActiveLbl' class='sec-meta'></span></div>\n"
+            + "    <div class='studio-card'>\n"
             + "      <div class='scene-grid' id='sceneGrid'>\n"
-            + "        <button class='scene-btn' data-s='daylight' onclick=\"applyScene('daylight')\"><div class='scene-t'>☀️ Daylight<span>›</span></div><div class='scene-d'>Dynamic sky · Warm glass · Squircle icons</div></button>\n"
-            + "        <button class='scene-btn' data-s='cinema' onclick=\"applyScene('cinema')\"><div class='scene-t'>🎬 Cinema OLED<span>›</span></div><div class='scene-d'>Pitch black · Smoked glass · Dark icons</div></button>\n"
-            + "        <button class='scene-btn' data-s='study' onclick=\"applyScene('study')\"><div class='scene-t'>🍂 Warm Study<span>›</span></div><div class='scene-d'>Ember glow · Paper icons · Rosewood audio</div></button>\n"
-            + "        <button class='scene-btn' data-s='cyber' onclick=\"applyScene('cyber')\"><div class='scene-t'>💎 Liquid Cyber<span>›</span></div><div class='scene-d'>Refraction glass · Neon halo · Crystal audio</div></button>\n"
+            + "        <button class='scene-btn' data-s='daylight' onclick=\"applyScene('daylight')\"><div class='scene-swatch sw-day'></div><span class='scene-check'>✓</span><div class='scene-t'>Daylight</div><div class='scene-d'>Dynamic sky · Warm glass</div></button>\n"
+            + "        <button class='scene-btn' data-s='cinema' onclick=\"applyScene('cinema')\"><div class='scene-swatch sw-cin'></div><span class='scene-check'>✓</span><div class='scene-t'>Cinema OLED</div><div class='scene-d'>Pitch black · Smoked glass</div></button>\n"
+            + "        <button class='scene-btn' data-s='study' onclick=\"applyScene('study')\"><div class='scene-swatch sw-stu'></div><span class='scene-check'>✓</span><div class='scene-t'>Warm Study</div><div class='scene-d'>Ember glow · Rosewood audio</div></button>\n"
+            + "        <button class='scene-btn' data-s='cyber' onclick=\"applyScene('cyber')\"><div class='scene-swatch sw-cyb'></div><span class='scene-check'>✓</span><div class='scene-t'>Liquid Cyber</div><div class='scene-d'>Refraction glass · Crystal audio</div></button>\n"
             + "      </div>\n"
-            + "      <div class='seg' style='margin-top:10px;margin-bottom:0'>\n"
-            + "        <button onclick=\"studioAct({op:'save_scene'})\">💾 Save My Look</button>\n"
-            + "        <button id='restoreCustomBtn' onclick=\"applyScene('custom')\">↺ Restore Saved Look</button>\n"
+            + "      <div class='btn-row'>\n"
+            + "        <button class='act-btn primary' onclick=\"studioAct({op:'save_scene'})\"><svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z'/></svg>Save My Look</button>\n"
+            + "        <button id='restoreCustomBtn' class='act-btn' onclick=\"applyScene('custom')\"><svg width='14' height='14' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'><path d='M3 12a9 9 0 1 0 3-6.7L3 8'/><path d='M3 3v5h5'/></svg>Restore Saved</button>\n"
             + "      </div>\n"
-            + "      <div class='toggle-row' style='margin-top:10px'>\n"
+            + "      <div class='divider'></div>\n"
+            + "      <div class='toggle-row'>\n"
             + "        <div><div class='toggle-lbl'>Day / Night Auto-Shift</div><div class='toggle-sub'>Daylight at 06:00 · Cinema OLED at 19:30</div></div>\n"
             + "        <label class='switch'><input id='autoSceneSw' type='checkbox' onchange=\"toggleFlag('scene_auto_day_night')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Background Atmosphere</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Atmosphere &amp; Theme</span></div>\n"
+            + "    <div class='studio-card'>\n"
+            + "      <div class='sub-label'><span>Background</span></div>\n"
             + "      <div class='pills' id='bgPills'>\n"
-            + "        <button class='pill' data-v='app_glow' onclick=\"setPref('background','app_glow')\">App Glow</button>\n"
-            + "        <button class='pill' data-v='sky' onclick=\"setPref('background','sky')\">Dynamic Sky</button>\n"
-            + "        <button class='pill' data-v='ember' onclick=\"setPref('background','ember')\">Ember</button>\n"
-            + "        <button class='pill' data-v='midnight' onclick=\"setPref('background','midnight')\">Midnight</button>\n"
-            + "        <button class='pill' data-v='ocean' onclick=\"setPref('background','ocean')\">Ocean</button>\n"
-            + "        <button class='pill' data-v='forest' onclick=\"setPref('background','forest')\">Forest</button>\n"
-            + "        <button class='pill' data-v='solid_black' onclick=\"setPref('background','solid_black')\">OLED Black</button>\n"
-            + "        <button class='pill' data-v='photo' onclick=\"setPref('background','photo')\">Phone Photo</button>\n"
+            + "        <button class='pill' data-v='app_glow' onclick=\"setPref('background','app_glow')\"><span class='pdot' style='background:linear-gradient(135deg,#38BDF8,#A78BFA)'></span>App Glow</button>\n"
+            + "        <button class='pill' data-v='sky' onclick=\"setPref('background','sky')\"><span class='pdot' style='background:linear-gradient(135deg,#60A5FA,#F59E0B)'></span>Dynamic Sky</button>\n"
+            + "        <button class='pill' data-v='ember' onclick=\"setPref('background','ember')\"><span class='pdot' style='background:#EA580C'></span>Ember</button>\n"
+            + "        <button class='pill' data-v='midnight' onclick=\"setPref('background','midnight')\"><span class='pdot' style='background:#4F46E5'></span>Midnight</button>\n"
+            + "        <button class='pill' data-v='ocean' onclick=\"setPref('background','ocean')\"><span class='pdot' style='background:#0284C7'></span>Ocean</button>\n"
+            + "        <button class='pill' data-v='forest' onclick=\"setPref('background','forest')\"><span class='pdot' style='background:#059669'></span>Forest</button>\n"
+            + "        <button class='pill' data-v='solid_black' onclick=\"setPref('background','solid_black')\"><span class='pdot' style='background:#111'></span>OLED Black</button>\n"
+            + "        <button class='pill' data-v='photo' onclick=\"setPref('background','photo')\"><span class='pdot' style='background:linear-gradient(135deg,#EC4899,#F59E0B)'></span>Phone Photo</button>\n"
+            + "      </div>\n"
+            + "      <div class='sub-label'><span>Menu Palette</span></div>\n"
+            + "      <div class='seg' id='themePills'>\n"
+            + "        <button data-v='wallpaper' onclick=\"setPref('theme','wallpaper')\">From Wallpaper</button>\n"
+            + "        <button data-v='warm' onclick=\"setPref('theme','warm')\">Warm Glass</button>\n"
+            + "        <button data-v='cool' onclick=\"setPref('theme','cool')\">Cool Slate</button>\n"
+            + "      </div>\n"
+            + "      <div class='sub-label'><span>Tint Intensity</span><span id='tintVal' class='sub-val'>75%</span></div>\n"
+            + "      <div class='slider-wrap'><input id='tintRange' type='range' min='0' max='100' step='5' value='75' onchange=\"setNum('color_intensity',this.value)\" oninput=\"document.getElementById('tintVal').textContent=this.value+'%'\"></div>\n"
+            + "      <div class='divider'></div>\n"
+            + "      <div class='toggle-row'>\n"
+            + "        <div><div class='toggle-lbl'>High Contrast Mode</div><div class='toggle-sub'>Crisp borders, bright labels &amp; vivid focus</div></div>\n"
+            + "        <label class='switch'><input id='contrastSw' type='checkbox' onchange=\"toggleFlag('contrast')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Glass & Optical Surfaces</div>\n"
-            + "      <div class='seg' id='surfaceStylePills' style='margin-bottom:10px'>\n"
-            + "        <button data-v='glass' onclick=\"setPref('ui_surface_style','glass')\">Glass Refraction</button>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Glass &amp; Optics</span></div>\n"
+            + "    <div class='studio-card'>\n"
+            + "      <div class='sub-label'><span>Surface Material</span></div>\n"
+            + "      <div class='seg' id='surfaceStylePills'>\n"
+            + "        <button data-v='glass' onclick=\"setPref('ui_surface_style','glass')\">Refraction</button>\n"
             + "        <button data-v='matte' onclick=\"setPref('ui_surface_style','matte')\">Matte Satin</button>\n"
-            + "        <button data-v='solid' onclick=\"setPref('ui_surface_style','solid')\">Solid Dark</button>\n"
+            + "        <button data-v='solid' onclick=\"setPref('ui_surface_style','solid')\">Solid Obsidian</button>\n"
             + "      </div>\n"
-            + "      <div class='slider-row'>\n"
-            + "        <div class='seg-label'><span>Glass Frost Depth</span><span id='frostVal' class='seg-val'>0%</span></div>\n"
-            + "        <input id='frostRange' type='range' min='0' max='100' value='0' onchange=\"setNum('glass_frost',this.value)\" oninput=\"document.getElementById('frostVal').textContent=this.value+'%'\">\n"
-            + "      </div>\n"
-            + "      <div class='seg-label' style='margin-top:14px'>Specular Sheen Highlight</div>\n"
-            + "      <div class='seg' id='sheenPills' style='margin-bottom:8px'>\n"
+            + "      <div class='sub-label'><span>Glass Frost Depth</span><span id='frostVal' class='sub-val'>0%</span></div>\n"
+            + "      <div class='slider-wrap'><input id='frostRange' type='range' min='0' max='100' value='0' onchange=\"setNum('glass_frost',this.value)\" oninput=\"document.getElementById('frostVal').textContent=this.value+'%'\"></div>\n"
+            + "      <div class='sub-label'><span>Specular Sheen</span></div>\n"
+            + "      <div class='seg' id='sheenPills'>\n"
             + "        <button data-v='0' onclick=\"setNum('glass_sheen',0)\">None</button>\n"
             + "        <button data-v='1' onclick=\"setNum('glass_sheen',1)\">Subtle</button>\n"
             + "        <button data-v='2' onclick=\"setNum('glass_sheen',2)\">Balanced</button>\n"
             + "        <button data-v='3' onclick=\"setNum('glass_sheen',3)\">Bright</button>\n"
             + "      </div>\n"
+            + "      <div class='divider'></div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Live Transition Glass</div><div class='toggle-sub'>Dynamic real-time refraction during background shifts</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Live Transition Glass</div><div class='toggle-sub'>Dynamic optical refraction across wallpaper shifts</div></div>\n"
             + "        <label class='switch'><input id='liveGlassSw' type='checkbox' onchange=\"toggleFlag('live_glass_transition')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Dock Spring Lens</div><div class='toggle-sub'>Magnifying liquid optical focus lens on dock tiles</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Dock Spring Lens</div><div class='toggle-sub'>Fluid magnifying focus lens across dock icons</div></div>\n"
             + "        <label class='switch'><input id='dockSpringSw' type='checkbox' onchange=\"toggleFlag('dock_spring_lens')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
+            + "      <div class='divider'></div>\n"
+            + "      <div class='sub-label'><span>Focus Motion Style</span></div>\n"
+            + "      <div id='motionStylePills'>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Travelling Physics</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='liquid' onclick=\"setPref('focus_motion_style','liquid')\">Liquid Spring</button>\n"
+            + "          <button class='pill' data-v='tilt' onclick=\"setPref('focus_motion_style','tilt')\">Spatial Tilt</button>\n"
+            + "          <button class='pill' data-v='mercury' onclick=\"setPref('focus_motion_style','mercury')\">Liquid Mercury</button>\n"
+            + "          <button class='pill' data-v='silk' onclick=\"setPref('focus_motion_style','silk')\">Silk Drift</button>\n"
+            + "          <button class='pill' data-v='arc' onclick=\"setPref('focus_motion_style','arc')\">Horizon Arc</button>\n"
+            + "          <button class='pill' data-v='detent' onclick=\"setPref('focus_motion_style','detent')\">Tactile Detent</button>\n"
+            + "          <button class='pill' data-v='levitate' onclick=\"setPref('focus_motion_style','levitate')\">Breathing Levitation</button>\n"
+            + "          <button class='pill' data-v='whip' onclick=\"setPref('focus_motion_style','whip')\">Kinetic Whip</button>\n"
+            + "          <button class='pill' data-v='magnetic' onclick=\"setPref('focus_motion_style','magnetic')\">Magnetic</button>\n"
+            + "          <button class='pill' data-v='crisp' onclick=\"setPref('focus_motion_style','crisp')\">Crisp Glide</button>\n"
+            + "        </div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Stationary &amp; Minimal</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='bloom' onclick=\"setPref('focus_motion_style','bloom')\">Aura Bloom</button>\n"
+            + "          <button class='pill' data-v='soft' onclick=\"setPref('focus_motion_style','soft')\">Soft Lift</button>\n"
+            + "          <button class='pill' data-v='classic' onclick=\"setPref('focus_motion_style','classic')\">Classic</button>\n"
+            + "          <button class='pill' data-v='instant' onclick=\"setPref('focus_motion_style','instant')\">Instant</button>\n"
+            + "        </div></div>\n"
+            + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Menu Theme & Dynamic Tint</div>\n"
-            + "      <div class='seg' id='themePills' style='margin-bottom:8px'>\n"
-            + "        <button data-v='wallpaper' onclick=\"setPref('theme','wallpaper')\">From Wallpaper</button>\n"
-            + "        <button data-v='warm' onclick=\"setPref('theme','warm')\">Warm Glass</button>\n"
-            + "        <button data-v='cool' onclick=\"setPref('theme','cool')\">Cool Slate</button>\n"
-            + "      </div>\n"
-            + "      <div class='slider-row'>\n"
-            + "        <div class='seg-label'><span>Wallpaper Tint Intensity</span><span id='tintVal' class='seg-val'>75%</span></div>\n"
-            + "        <input id='tintRange' type='range' min='0' max='100' step='5' value='75' onchange=\"setNum('color_intensity',this.value)\" oninput=\"document.getElementById('tintVal').textContent=this.value+'%'\">\n"
-            + "      </div>\n"
-            + "      <div class='toggle-row' style='margin-top:6px'>\n"
-            + "        <div><div class='toggle-lbl'>High Contrast Mode</div><div class='toggle-sub'>Vivid high-visibility borders, text & focus accents</div></div>\n"
-            + "        <label class='switch'><input id='contrastSw' type='checkbox' onchange=\"toggleFlag('contrast')\"><span class='slider'></span></label>\n"
-            + "      </div>\n"
-            + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>App Icons & Docks</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>App Icons &amp; Home Rows</span></div>\n"
+            + "    <div class='studio-card'>\n"
+            + "      <div class='sub-label'><span>Icon Finish</span></div>\n"
             + "      <div class='pills' id='iconStylePills'>\n"
             + "        <button class='pill' data-v='brand' onclick=\"setPref('icon_style','brand')\">Brand</button>\n"
             + "        <button class='pill' data-v='minimalist' onclick=\"setPref('icon_style','minimalist')\">Minimalist</button>\n"
@@ -783,102 +1314,117 @@ final class PhoneDropServer {
             + "        <button class='pill' data-v='outlined' onclick=\"setPref('icon_style','outlined')\">Outlined</button>\n"
             + "        <button class='pill' data-v='original' onclick=\"setPref('icon_style','original')\">Original</button>\n"
             + "      </div>\n"
-            + "      <div class='seg-label' style='margin-top:14px'>Icon Shape & Scale</div>\n"
-            + "      <div class='seg' id='iconShapePills' style='flex-wrap:wrap;margin-bottom:8px'>\n"
-            + "        <button data-v='squircle' onclick=\"setPref('icon_shape','squircle')\">Squircle</button>\n"
-            + "        <button data-v='circle' onclick=\"setPref('icon_shape','circle')\">Circle</button>\n"
-            + "        <button data-v='rounded' onclick=\"setPref('icon_shape','rounded')\">Rounded</button>\n"
-            + "        <button data-v='square' onclick=\"setPref('icon_shape','square')\">Square</button>\n"
-            + "        <button data-v='superellipse' onclick=\"setPref('icon_shape','superellipse')\">Superellipse</button>\n"
-            + "        <button data-v='teardrop' onclick=\"setPref('icon_shape','teardrop')\">Teardrop</button>\n"
-            + "        <button data-v='petal' onclick=\"setPref('icon_shape','petal')\">Petal</button>\n"
-            + "        <button data-v='scallop' onclick=\"setPref('icon_shape','scallop')\">Scallop</button>\n"
-            + "        <button data-v='hexagon' onclick=\"setPref('icon_shape','hexagon')\">Hexagon</button>\n"
-            + "        <button data-v='octagon' onclick=\"setPref('icon_shape','octagon')\">Octagon</button>\n"
-            + "        <button data-v='shield' onclick=\"setPref('icon_shape','shield')\">Shield</button>\n"
-            + "        <button data-v='cushion' onclick=\"setPref('icon_shape','cushion')\">Cushion</button>\n"
-            + "        <button data-v='landscape' onclick=\"setPref('icon_shape','landscape')\">Landscape</button>\n"
-            + "        <button data-v='poster' onclick=\"setPref('icon_shape','poster')\">Poster</button>\n"
-            + "        <button data-v='frameless' onclick=\"setPref('icon_shape','frameless')\">Frameless</button>\n"
+            + "      <div class='sub-label'><span>Icon Shape</span></div>\n"
+            + "      <div class='shape-grid' id='iconShapePills'>\n"
+            + "        <button class='shape-btn' data-v='squircle' onclick=\"setPref('icon_shape','squircle')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='3' y='3' width='18' height='18' rx='6'/></svg><span>Squircle</span></button>\n"
+            + "        <button class='shape-btn' data-v='circle' onclick=\"setPref('icon_shape','circle')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><circle cx='12' cy='12' r='9'/></svg><span>Circle</span></button>\n"
+            + "        <button class='shape-btn' data-v='rounded' onclick=\"setPref('icon_shape','rounded')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='3' y='3' width='18' height='18' rx='4'/></svg><span>Rounded</span></button>\n"
+            + "        <button class='shape-btn' data-v='square' onclick=\"setPref('icon_shape','square')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='3' y='3' width='18' height='18' rx='1.5'/></svg><span>Square</span></button>\n"
+            + "        <button class='shape-btn' data-v='superellipse' onclick=\"setPref('icon_shape','superellipse')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M12 3C18.5 3 21 5.5 21 12C21 18.5 18.5 21 12 21C5.5 21 3 18.5 3 12C3 5.5 5.5 3 12 3Z'/></svg><span>Superellipse</span></button>\n"
+            + "        <button class='shape-btn' data-v='teardrop' onclick=\"setPref('icon_shape','teardrop')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M12 3A9 9 0 0 0 3 12A9 9 0 0 0 12 21H19.5A1.5 1.5 0 0 0 21 19.5V12A9 9 0 0 0 12 3Z'/></svg><span>Teardrop</span></button>\n"
+            + "        <button class='shape-btn' data-v='petal' onclick=\"setPref('icon_shape','petal')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M5 3H14A7 7 0 0 1 21 10V19A2 2 0 0 1 19 21H10A7 7 0 0 1 3 14V5A2 2 0 0 1 5 3Z'/></svg><span>Petal</span></button>\n"
+            + "        <button class='shape-btn' data-v='scallop' onclick=\"setPref('icon_shape','scallop')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='1.9'><path d='M12 2.5L14.5 4.8L17.9 4.5L18.9 7.8L21.5 10L20.5 13.3L21.5 16.5L18.4 18.1L17 21.1L13.7 20.5L12 22L10.3 20.5L7 21.1L5.6 18.1L2.5 16.5L3.5 13.3L2.5 10L5.1 7.8L6.1 4.5L9.5 4.8Z'/></svg><span>Scallop</span></button>\n"
+            + "        <button class='shape-btn' data-v='hexagon' onclick=\"setPref('icon_shape','hexagon')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polygon points='12 2.5 20.2 7.2 20.2 16.8 12 21.5 3.8 16.8 3.8 7.2'/></svg><span>Hexagon</span></button>\n"
+            + "        <button class='shape-btn' data-v='octagon' onclick=\"setPref('icon_shape','octagon')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><polygon points='8.2 3 15.8 3 21 8.2 21 15.8 15.8 21 8.2 21 3 15.8 3 8.2'/></svg><span>Octagon</span></button>\n"
+            + "        <button class='shape-btn' data-v='shield' onclick=\"setPref('icon_shape','shield')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M5 4H19V12.5C19 17 15.5 19.8 12 21.2C8.5 19.8 5 17 5 12.5Z'/></svg><span>Shield</span></button>\n"
+            + "        <button class='shape-btn' data-v='cushion' onclick=\"setPref('icon_shape','cushion')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><path d='M12 3Q20.5 3.5 21 12Q20.5 20.5 12 21Q3.5 20.5 3 12Q3.5 3.5 12 3Z'/></svg><span>Cushion</span></button>\n"
+            + "        <button class='shape-btn' data-v='landscape' onclick=\"setPref('icon_shape','landscape')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='2' y='6' width='20' height='12' rx='3.5'/></svg><span>Landscape</span></button>\n"
+            + "        <button class='shape-btn' data-v='poster' onclick=\"setPref('icon_shape','poster')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2'><rect x='6' y='2.5' width='12' height='19' rx='3.5'/></svg><span>Poster</span></button>\n"
+            + "        <button class='shape-btn' data-v='frameless' onclick=\"setPref('icon_shape','frameless')\"><svg viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-dasharray='3 3'><rect x='4' y='4' width='16' height='16' rx='5'/></svg><span>Frameless</span></button>\n"
             + "      </div>\n"
-            + "      <div class='seg' id='iconSizePills' style='margin-bottom:8px'>\n"
+            + "      <div class='sub-label'><span>Icon Scale</span></div>\n"
+            + "      <div class='seg' id='iconSizePills'>\n"
             + "        <button data-v='85' onclick=\"setNum('icon_size_pct',85)\">85%</button>\n"
             + "        <button data-v='100' onclick=\"setNum('icon_size_pct',100)\">100%</button>\n"
             + "        <button data-v='115' onclick=\"setNum('icon_size_pct',115)\">115%</button>\n"
             + "        <button data-v='130' onclick=\"setNum('icon_size_pct',130)\">130%</button>\n"
             + "      </div>\n"
+            + "      <div class='divider'></div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Recent Shortcuts Dock</div><div class='toggle-sub'>Auto-fit 16:9 recent apps dock on Home</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Recent Shortcuts Row</div><div class='toggle-sub'>16:9 recently opened apps below Home</div></div>\n"
             + "        <label class='switch'><input id='recentsSw' type='checkbox' onchange=\"toggleFlag('recents')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Bottom Glass Dock</div><div class='toggle-sub'>Quick dock bar at the bottom of Home</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Bottom Glass Dock</div><div class='toggle-sub'>Quick utility dock below Home rows</div></div>\n"
             + "        <label class='switch'><input id='dockSw' type='checkbox' onchange=\"toggleFlag('show_dock')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Focus Glow Halo</div><div class='toggle-sub'>Luminous ambient aura behind focused icon</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Focus Glow Halo</div><div class='toggle-sub'>Soft ambient glow behind the focused app</div></div>\n"
             + "        <label class='switch'><input id='glowSw' type='checkbox' onchange=\"toggleFlag('ambient_glow')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "      <div class='toggle-row'>\n"
-            + "        <div><div class='toggle-lbl'>Always Show App Names</div><div class='toggle-sub'>Display labels under all Home icons</div></div>\n"
+            + "        <div><div class='toggle-lbl'>Always Show App Names</div><div class='toggle-sub'>Keep labels visible under Home icons</div></div>\n"
             + "        <label class='switch'><input id='labelsSw' type='checkbox' onchange=\"toggleFlag('labels')\"><span class='slider'></span></label>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Clock & Audio</div>\n"
-            + "      <div class='pills' id='clockStylePills' style='margin-bottom:12px'>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Clock &amp; Acoustic Profile</span></div>\n"
+            + "    <div class='studio-card'>\n"
+            + "      <div class='sub-label'><span>Clock Typography</span></div>\n"
+            + "      <div class='pills' id='clockStylePills'>\n"
             + "        <button class='pill' data-v='modern' onclick=\"setPref('clock_style','modern')\">Modern</button>\n"
             + "        <button class='pill' data-v='editorial' onclick=\"setPref('clock_style','editorial')\">Editorial Serif</button>\n"
             + "        <button class='pill' data-v='condensed' onclick=\"setPref('clock_style','condensed')\">Cinema</button>\n"
             + "        <button class='pill' data-v='mono' onclick=\"setPref('clock_style','mono')\">Monospace</button>\n"
             + "        <button class='pill' data-v='thin' onclick=\"setPref('clock_style','thin')\">Ultra Light</button>\n"
             + "      </div>\n"
-            + "      <div class='seg-label'>Sound Profile</div>\n"
-            + "      <div class='pills' id='soundPackPills' style='margin-bottom:0'>\n"
-            + "        <button class='pill' data-v='none' onclick=\"setPref('ui_sounds_pack','none')\">None</button>\n"
-            + "        <button class='pill' data-v='glass' onclick=\"setPref('ui_sounds_pack','glass')\">Liquid Glass</button>\n"
-            + "        <button class='pill' data-v='ice' onclick=\"setPref('ui_sounds_pack','ice')\">Arctic Frost</button>\n"
-            + "        <button class='pill' data-v='ceramic' onclick=\"setPref('ui_sounds_pack','ceramic')\">Porcelain</button>\n"
-            + "        <button class='pill' data-v='prism' onclick=\"setPref('ui_sounds_pack','prism')\">Prism Chime</button>\n"
-            + "        <button class='pill' data-v='wood' onclick=\"setPref('ui_sounds_pack','wood')\">Warm Wood</button>\n"
-            + "        <button class='pill' data-v='bamboo' onclick=\"setPref('ui_sounds_pack','bamboo')\">Bamboo</button>\n"
-            + "        <button class='pill' data-v='kalimba' onclick=\"setPref('ui_sounds_pack','kalimba')\">Kalimba</button>\n"
-            + "        <button class='pill' data-v='harp' onclick=\"setPref('ui_sounds_pack','harp')\">Silk Harp</button>\n"
-            + "        <button class='pill' data-v='pebble' onclick=\"setPref('ui_sounds_pack','pebble')\">River Stone</button>\n"
-            + "        <button class='pill' data-v='pulse' onclick=\"setPref('ui_sounds_pack','pulse')\">Velvet Pulse</button>\n"
-            + "        <button class='pill' data-v='mechanical' onclick=\"setPref('ui_sounds_pack','mechanical')\">Tactile Switch</button>\n"
-            + "        <button class='pill' data-v='horology' onclick=\"setPref('ui_sounds_pack','horology')\">Swiss Crown</button>\n"
-            + "        <button class='pill' data-v='shutter' onclick=\"setPref('ui_sounds_pack','shutter')\">Leica Shutter</button>\n"
-            + "        <button class='pill' data-v='console' onclick=\"setPref('ui_sounds_pack','console')\">Living Room</button>\n"
-            + "        <button class='pill' data-v='rhodes' onclick=\"setPref('ui_sounds_pack','rhodes')\">Velvet Keys</button>\n"
-            + "        <button class='pill' data-v='analog' onclick=\"setPref('ui_sounds_pack','analog')\">Analog Warmth</button>\n"
-            + "        <button class='pill' data-v='arcade' onclick=\"setPref('ui_sounds_pack','arcade')\">Micro Retro</button>\n"
-            + "        <button class='pill' data-v='dew' onclick=\"setPref('ui_sounds_pack','dew')\">Dewdrop</button>\n"
-            + "        <button class='pill' data-v='temple' onclick=\"setPref('ui_sounds_pack','temple')\">Bronze Bowl</button>\n"
-            + "        <button class='pill' data-v='sonar' onclick=\"setPref('ui_sounds_pack','sonar')\">Deep Aurora</button>\n"
+            + "      <div class='divider'></div>\n"
+            + "      <div class='sub-label'><span>UI Sound Profile</span></div>\n"
+            + "      <div id='soundPackPills'>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Silent</div><div class='pills'><button class='pill' data-v='none' onclick=\"setPref('ui_sounds_pack','none')\">None (Silent)</button></div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Crystal &amp; Glass</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='glass' onclick=\"setPref('ui_sounds_pack','glass')\">Liquid Glass</button>\n"
+            + "          <button class='pill' data-v='ice' onclick=\"setPref('ui_sounds_pack','ice')\">Arctic Frost</button>\n"
+            + "          <button class='pill' data-v='ceramic' onclick=\"setPref('ui_sounds_pack','ceramic')\">Porcelain</button>\n"
+            + "          <button class='pill' data-v='prism' onclick=\"setPref('ui_sounds_pack','prism')\">Prism Chime</button>\n"
+            + "        </div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Organic &amp; Wood</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='wood' onclick=\"setPref('ui_sounds_pack','wood')\">Warm Wood</button>\n"
+            + "          <button class='pill' data-v='bamboo' onclick=\"setPref('ui_sounds_pack','bamboo')\">Bamboo</button>\n"
+            + "          <button class='pill' data-v='kalimba' onclick=\"setPref('ui_sounds_pack','kalimba')\">Kalimba</button>\n"
+            + "          <button class='pill' data-v='harp' onclick=\"setPref('ui_sounds_pack','harp')\">Silk Harp</button>\n"
+            + "          <button class='pill' data-v='pebble' onclick=\"setPref('ui_sounds_pack','pebble')\">River Stone</button>\n"
+            + "        </div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Tactile &amp; Mechanical</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='pulse' onclick=\"setPref('ui_sounds_pack','pulse')\">Velvet Pulse</button>\n"
+            + "          <button class='pill' data-v='mechanical' onclick=\"setPref('ui_sounds_pack','mechanical')\">Tactile Switch</button>\n"
+            + "          <button class='pill' data-v='horology' onclick=\"setPref('ui_sounds_pack','horology')\">Swiss Crown</button>\n"
+            + "          <button class='pill' data-v='shutter' onclick=\"setPref('ui_sounds_pack','shutter')\">Leica Shutter</button>\n"
+            + "        </div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Console &amp; Synth</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='console' onclick=\"setPref('ui_sounds_pack','console')\">Living Room</button>\n"
+            + "          <button class='pill' data-v='rhodes' onclick=\"setPref('ui_sounds_pack','rhodes')\">Velvet Keys</button>\n"
+            + "          <button class='pill' data-v='analog' onclick=\"setPref('ui_sounds_pack','analog')\">Analog Warmth</button>\n"
+            + "          <button class='pill' data-v='arcade' onclick=\"setPref('ui_sounds_pack','arcade')\">Micro Retro</button>\n"
+            + "        </div></div>\n"
+            + "        <div class='snd-group'><div class='snd-cat'>Zen &amp; Ambient</div><div class='pills'>\n"
+            + "          <button class='pill' data-v='dew' onclick=\"setPref('ui_sounds_pack','dew')\">Dewdrop</button>\n"
+            + "          <button class='pill' data-v='temple' onclick=\"setPref('ui_sounds_pack','temple')\">Bronze Bowl</button>\n"
+            + "          <button class='pill' data-v='sonar' onclick=\"setPref('ui_sounds_pack','sonar')\">Deep Aurora</button>\n"
+            + "        </div></div>\n"
             + "      </div>\n"
             + "    </div>\n"
             + "  </div>\n"
             + "  <div id='pane1' class='pane'>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>TV Framing</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Send Photos to TV</span></div>\n"
+            + "    <div class='studio-card'>\n"
+            + "      <div class='sub-label'><span>TV Framing</span></div>\n"
             + "      <div class='seg'>\n"
             + "        <button id='fitCover' class='on' onclick=\"setFit('cover')\">Fill TV (16:9)</button>\n"
             + "        <button id='fitContain' onclick=\"setFit('contain')\">Full Photo + Blur</button>\n"
             + "      </div>\n"
             + "      <input id='picker' type='file' accept='image/*' multiple hidden onchange='handleFiles(this.files)'>\n"
             + "      <div class='drop-btn' onclick=\"document.getElementById('picker').click()\">\n"
-            + "        <div class='drop-icon'>🖼️</div>\n"
+            + "        <div class='drop-badge'><svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><path d='M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4'/><polyline points='17 8 12 3 7 8'/><line x1='12' y1='3' x2='12' y2='15'/></svg></div>\n"
             + "        <div class='drop-title'>Choose Photos to Send</div>\n"
-            + "        <div class='drop-hint'>Camera Roll, Google Photos, or Files<br>Select one or multiple photos</div>\n"
+            + "        <div class='drop-hint'>Camera Roll, Photos, or Files · Applies instantly on TV</div>\n"
             + "      </div>\n"
             + "      <div id='prog' class='prog'>\n"
             + "        <div class='bar-bg'><div id='bar' class='bar-fg'></div></div>\n"
             + "        <div id='progTxt' class='prog-txt'>Preparing…</div>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Auto-Rotate Slideshow</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Slideshow Cadence</span></div>\n"
+            + "    <div class='studio-card'>\n"
             + "      <div class='pills' id='slidePills'>\n"
             + "        <button class='pill' data-m='0' onclick='setSlide(0)'>Off</button>\n"
             + "        <button class='pill' data-m='5' onclick='setSlide(5)'>5 min</button>\n"
@@ -888,30 +1434,139 @@ final class PhoneDropServer {
             + "        <button class='pill' data-m='360' onclick='setSlide(360)'>6 hr</button>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Saved on TV (<span id='galCount'>0</span>)</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>TV Photo Library</span><span class='sec-meta'><span id='galCount'>0</span> saved</span></div>\n"
+            + "    <div class='studio-card'>\n"
             + "      <div id='gallery'></div>\n"
             + "    </div>\n"
             + "  </div>\n"
             + "  <div id='pane2' class='pane'>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'>Weather Location</div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Weather Location</span></div>\n"
+            + "    <div class='studio-card'>\n"
             + "      <div class='inp-row'>\n"
-            + "        <input id='cityInp' class='inp' placeholder='Auto-detect (or type city e.g. Nairobi, London)'>\n"
-            + "        <button class='mini-btn pin' onclick='saveCity()'>Save</button>\n"
+            + "        <input id='cityInp' class='inp' placeholder='Auto-detect or enter city (e.g. Nairobi, London)'>\n"
+            + "        <button class='mini-btn primary' onclick='saveCity()'>Save</button>\n"
             + "      </div>\n"
             + "    </div>\n"
-            + "    <div class='glass'>\n"
-            + "      <div class='seg-label'><span>Home Row Apps</span><span class='seg-val'>Pin, Reorder or Rename</span></div>\n"
+            + "    <div class='sec-hdr'><span class='sec-title'>Home Row Apps</span><span class='sec-meta'>Pin, Reorder &amp; Rename</span></div>\n"
+            + "    <div class='studio-card'>\n"
             + "      <div id='appsList'></div>\n"
             + "    </div>\n"
             + "  </div>\n"
             + "</div>\n"
             + "<div id='toast' class='toast'></div>\n"
             + "<script>\n"
-            + "const TOKEN='" + token + "';\n"
+            + "const TOKEN='" + escapeJson(token) + "';\n"
+            + "const TV_IP='" + escapeJson(lanIp != null ? lanIp : "") + "';\n"
+            + "const TV_PORT=" + boundPort + ";\n"
+            + "const MDNS_HOST='" + escapeJson(mdnsHostname) + "';\n"
+            + "try{if(TV_IP)localStorage.setItem('luma_last_ip',TV_IP);localStorage.setItem('luma_last_port',String(TV_PORT));}catch(e){}\n"
             + "let fitMode='cover';\n"
             + "let studioState={};\n"
+            + "let scanningTv=false;\n"
+            + "let failCount=0;\n"
+            + "function setConnUi(state,title,sub,pct){\n"
+            + "  const b=document.getElementById('connBadge'),t=document.getElementById('connTxt'),r=document.getElementById('reconnBox');\n"
+            + "  const rt=document.getElementById('reconnTitle'),rs=document.getElementById('reconnSub'),fg=document.getElementById('reconnFg'),btn=document.getElementById('reconnBtn');\n"
+            + "  if(state==='ok'){\n"
+            + "    b.className='badge'; t.textContent='Live'; r.classList.remove('show'); failCount=0;\n"
+            + "  }else if(state==='search'){\n"
+            + "    b.className='badge warn'; t.textContent='Searching…'; r.classList.add('show');\n"
+            + "    rt.textContent=title||'Searching local network…'; rs.textContent=sub||'Checking mDNS & Wi-Fi devices';\n"
+            + "    if(pct!==undefined) fg.style.width=Math.max(4,Math.min(100,pct))+'%';\n"
+            + "    btn.disabled=true; btn.textContent='Scanning…';\n"
+            + "  }else{\n"
+            + "    b.className='badge err'; t.textContent='Offline'; r.classList.add('show');\n"
+            + "    rt.textContent=title||'TV not found on this Wi-Fi'; rs.textContent=sub||'Make sure your TV is awake on the same Wi-Fi, or rescan the QR code.';\n"
+            + "    fg.style.width='0%'; btn.disabled=false; btn.textContent='Find TV';\n"
+            + "  }\n"
+            + "}\n"
+            + "async function probeOrigin(origin,timeoutMs){\n"
+            + "  const ac=typeof AbortController!=='undefined'?new AbortController():null;\n"
+            + "  const tid=ac?setTimeout(()=>ac.abort(),timeoutMs||800):null;\n"
+            + "  try{\n"
+            + "    const r=await fetch(origin+'/api/ping?t='+TOKEN,{mode:'cors',cache:'no-store',signal:ac?ac.signal:undefined});\n"
+            + "    if(tid)clearTimeout(tid);\n"
+            + "    if(!r.ok)return null;\n"
+            + "    const d=await r.json();\n"
+            + "    if(d&&d.ok&&d.app==='luma-home')return {origin,info:d};\n"
+            + "  }catch(e){if(tid)clearTimeout(tid);}\n"
+            + "  return null;\n"
+            + "}\n"
+            + "async function probeBatch(origins,timeoutMs){\n"
+            + "  let found=null;\n"
+            + "  await Promise.all(origins.map(async o=>{\n"
+            + "    if(found)return;\n"
+            + "    const res=await probeOrigin(o,timeoutMs);\n"
+            + "    if(res&&!found)found=res;\n"
+            + "  }));\n"
+            + "  return found;\n"
+            + "}\n"
+            + "function onFoundTv(res){\n"
+            + "  scanningTv=false;\n"
+            + "  try{if(res.info&&res.info.ip)localStorage.setItem('luma_last_ip',res.info.ip);}catch(e){}\n"
+            + "  if(res.origin===location.origin){\n"
+            + "    setConnUi('ok'); showToast('Reconnected to Luma TV!'); loadStudio(); loadGallery();\n"
+            + "  }else{\n"
+            + "    setConnUi('search','Found Luma TV!','Switching to '+res.origin.replace('http://','')+'…',100);\n"
+            + "    setTimeout(()=>{location.replace(res.origin+'/?t='+TOKEN);},260);\n"
+            + "  }\n"
+            + "}\n"
+            + "async function findTvOnNetwork(manual){\n"
+            + "  if(scanningTv)return;\n"
+            + "  scanningTv=true;\n"
+            + "  setConnUi('search','Searching for Luma TV…','Trying '+MDNS_HOST+' & recent ports…',10);\n"
+            + "  const ports=[TV_PORT,8484,8485,8486].filter((v,i,a)=>v>0&&a.indexOf(v)===i);\n"
+            + "  const phase1=[location.origin];\n"
+            + "  ports.forEach(p=>phase1.push('http://'+MDNS_HOST+':'+p));\n"
+            + "  const baseHost=location.hostname;\n"
+            + "  ports.forEach(p=>{const u='http://'+baseHost+':'+p;if(phase1.indexOf(u)<0)phase1.push(u);});\n"
+            + "  let hit=await probeBatch(phase1,1100);\n"
+            + "  if(hit){onFoundTv(hit);return;}\n"
+            + "  let seedIp=/^\\d+\\.\\d+\\.\\d+\\.\\d+$/.test(baseHost)?baseHost:TV_IP;\n"
+            + "  if(!seedIp){try{seedIp=localStorage.getItem('luma_last_ip')||'';}catch(e){}}\n"
+            + "  const m=seedIp&&seedIp.match(/^(\\d+\\.\\d+\\.\\d+)\\.(\\d+)$/);\n"
+            + "  if(m){\n"
+            + "    const prefix=m[1], lastOct=parseInt(m[2],10);\n"
+            + "    const order=[];\n"
+            + "    for(let d=1;d<=24;d++){\n"
+            + "      if(lastOct+d<=254)order.push(lastOct+d);\n"
+            + "      if(lastOct-d>=1)order.push(lastOct-d);\n"
+            + "    }\n"
+            + "    for(let o=1;o<=254;o++){if(o!==lastOct&&order.indexOf(o)<0)order.push(o);}\n"
+            + "    const scanPort=ports[0]||8484;\n"
+            + "    const batchSize=28;\n"
+            + "    for(let i=0;i<order.length;i+=batchSize){\n"
+            + "      const pct=18+Math.round((i/order.length)*80);\n"
+            + "      setConnUi('search','Scanning Wi-Fi for Luma TV…','Checking '+prefix+'.x ('+pct+'%)',pct);\n"
+            + "      const chunk=order.slice(i,i+batchSize).map(o=>'http://'+prefix+'.'+o+':'+scanPort);\n"
+            + "      hit=await probeBatch(chunk,700);\n"
+            + "      if(hit){onFoundTv(hit);return;}\n"
+            + "    }\n"
+            + "  }\n"
+            + "  scanningTv=false;\n"
+            + "  setConnUi('err','Luma TV not found','Ensure your TV is awake on the same Wi-Fi, then tap Find TV or rescan QR.');\n"
+            + "}\n"
+            + "async function checkConnection(autoFind){\n"
+            + "  if(scanningTv)return;\n"
+            + "  const hit=await probeOrigin(location.origin,2200);\n"
+            + "  if(hit){\n"
+            + "    if(failCount>0){setConnUi('ok');loadStudio();loadGallery();}\n"
+            + "    failCount=0;\n"
+            + "  }else{\n"
+            + "    failCount++;\n"
+            + "    if(autoFind||failCount>=2)findTvOnNetwork(false);\n"
+            + "  }\n"
+            + "}\n"
+            + "async function probeMdnsLink(){\n"
+            + "  if(location.hostname===MDNS_HOST)return;\n"
+            + "  const mdnsOrigin='http://'+MDNS_HOST+':'+TV_PORT;\n"
+            + "  const hit=await probeOrigin(mdnsOrigin,1500);\n"
+            + "  if(hit){\n"
+            + "    const btn=document.getElementById('mdnsBtn');\n"
+            + "    btn.href=mdnsOrigin+'/?t='+TOKEN;\n"
+            + "    btn.style.display='inline-flex';\n"
+            + "  }\n"
+            + "}\n"
             + "function switchTab(idx){\n"
             + "  for(let i=0;i<3;i++){\n"
             + "    document.getElementById('tabBtn'+i).className='tab'+(i===idx?' on':'');\n"
@@ -930,12 +1585,15 @@ final class PhoneDropServer {
             + "}\n"
             + "async function studioAct(params,toastMsg){\n"
             + "  const body=Object.keys(params).map(k=>encodeURIComponent(k)+'='+encodeURIComponent(params[k])).join('&');\n"
-            + "  const r=await fetch('/api/studio?t='+TOKEN,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});\n"
-            + "  if(r.ok){\n"
-            + "    const d=await r.json();\n"
-            + "    if(d.state)renderStudio(d.state);\n"
-            + "    if(toastMsg||d.message)showToast(toastMsg||d.message);\n"
-            + "  }\n"
+            + "  try{\n"
+            + "    const r=await fetch('/api/studio?t='+TOKEN,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});\n"
+            + "    if(r.ok){\n"
+            + "      setConnUi('ok');\n"
+            + "      const d=await r.json();\n"
+            + "      if(d.state)renderStudio(d.state);\n"
+            + "      if(toastMsg||d.message)showToast(toastMsg||d.message);\n"
+            + "    }\n"
+            + "  }catch(e){findTvOnNetwork(false);}\n"
             + "}\n"
             + "function applyScene(s){studioAct({op:'scene',scene:s});}\n"
             + "function setPref(k,v){studioAct({op:'set',key:k,val:v},'Updated on TV');}\n"
@@ -952,6 +1610,7 @@ final class PhoneDropServer {
             + "  mark('themePills',s.theme);\n"
             + "  mark('surfaceStylePills',s.uiSurfaceStyle);\n"
             + "  mark('sheenPills',s.glassSheen);\n"
+            + "  mark('motionStylePills',s.focusMotionStyle);\n"
             + "  mark('iconStylePills',s.iconStyle);\n"
             + "  mark('iconShapePills',s.iconShape);\n"
             + "  mark('iconSizePills',s.iconSize);\n"
@@ -974,7 +1633,7 @@ final class PhoneDropServer {
             + "    box.innerHTML=s.apps.map(a=>{\n"
             + "      const safePkg=a.pkg.replace(/'/g,'');\n"
             + "      const safeName=(a.name||'').replace(/\"/g,'&quot;').replace(/'/g,'&#39;');\n"
-            + "      return `<div class='app-row'><div class='app-name'>${a.pinned?'⭐ ':''}${a.name}</div><div class='app-btns'>`\n"
+            + "      return `<div class='app-row'><div class='app-name'>${a.pinned?\"<span class='pin-dot'></span>\":\"\"}${a.name}</div><div class='app-btns'>`\n"
             + "        +(a.pinned?`<button class='mini-btn' onclick=\"studioAct({op:'move_app',pkg:'${safePkg}',dir:'-1'})\">←</button><button class='mini-btn' onclick=\"studioAct({op:'move_app',pkg:'${safePkg}',dir:'1'})\">→</button>`:'')\n"
             + "        +`<button class='mini-btn' onclick=\"renameApp('${safePkg}','${safeName}')\">✎</button>`\n"
             + "        +`<button class='mini-btn ${a.pinned?'pin':''}' onclick=\"studioAct({op:'pin_app',pkg:'${safePkg}'})\">${a.pinned?'Pinned':'+ Home'}</button></div></div>`;\n"
@@ -1036,18 +1695,18 @@ final class PhoneDropServer {
             + "  });\n"
             + "}\n"
             + "async function selectWp(id){\n"
-            + "  await fetch('/api/select?t='+TOKEN+'&id='+encodeURIComponent(id),{method:'POST'});\n"
-            + "  showToast('Applied on TV'); loadGallery(); loadStudio();\n"
+            + "  try{await fetch('/api/select?t='+TOKEN+'&id='+encodeURIComponent(id),{method:'POST'});\n"
+            + "  showToast('Applied on TV'); loadGallery(); loadStudio();}catch(e){findTvOnNetwork(false);}\n"
             + "}\n"
             + "async function deleteWp(ev,id){\n"
             + "  ev.stopPropagation();\n"
-            + "  await fetch('/api/delete?t='+TOKEN+'&id='+encodeURIComponent(id),{method:'POST'});\n"
-            + "  showToast('Removed from TV'); loadGallery(); loadStudio();\n"
+            + "  try{await fetch('/api/delete?t='+TOKEN+'&id='+encodeURIComponent(id),{method:'POST'});\n"
+            + "  showToast('Removed from TV'); loadGallery(); loadStudio();}catch(e){findTvOnNetwork(false);}\n"
             + "}\n"
             + "async function setSlide(m){\n"
-            + "  await fetch('/api/slideshow?t='+TOKEN+'&min='+m,{method:'POST'});\n"
+            + "  try{await fetch('/api/slideshow?t='+TOKEN+'&min='+m,{method:'POST'});\n"
             + "  showToast(m===0?'Slideshow off':'Slideshow every '+(m>=60?(m/60)+' hr':m+' min'));\n"
-            + "  loadGallery();\n"
+            + "  loadGallery();}catch(e){findTvOnNetwork(false);}\n"
             + "}\n"
             + "async function loadGallery(){\n"
             + "  try{\n"
@@ -1065,12 +1724,15 @@ final class PhoneDropServer {
             + "      const act=it.id===d.active;\n"
             + "      return \"<div class='card \"+(act?'active':'')+\"' onclick=\\\"selectWp('\"+it.id+\"')\\\">\"\n"
             + "        +\"<img loading='lazy' src='/api/thumb?t=\"+TOKEN+\"&id=\"+encodeURIComponent(it.id)+\"'>\"\n"
-            + "        +(act?\"<span class='live-tag'>LIVE ON TV</span>\":\"\")\n"
+            + "        +(act?\"<span class='live-tag'>Active on TV</span>\":\"\")\n"
             + "        +\"<button class='del-btn' onclick=\\\"deleteWp(event,'\"+it.id+\"')\\\">×</button></div>\";\n"
             + "    }).join('');\n"
             + "  }catch(e){}\n"
             + "}\n"
-            + "loadStudio(); loadGallery();\n"
+            + "document.addEventListener('visibilitychange',()=>{if(!document.hidden)checkConnection(true);});\n"
+            + "window.addEventListener('online',()=>checkConnection(true));\n"
+            + "setInterval(()=>{if(!document.hidden)checkConnection(false);},8000);\n"
+            + "loadStudio(); loadGallery(); probeMdnsLink();\n"
             + "</script></body></html>";
     }
 }

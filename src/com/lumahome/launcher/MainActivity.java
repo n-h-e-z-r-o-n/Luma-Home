@@ -152,6 +152,12 @@ public final class MainActivity extends Activity {
     private android.animation.ValueAnimator homeScrollAnimator;
     private UiSoundEngine sfx;
     private List<String> soundProfileRowIds;
+    private List<String> motionStyleRowIds;
+    private String previewMotionStyleOverride;
+    private boolean previewMotionScopeAllApps;
+    private Runnable motionPreviewTick;
+    private int motionPreviewStep;
+    private View motionPreviewPrevTile;
     private long lastUserNavMs;
     private int lastUserNavDir=1;
     private PhoneDropServer phoneDrop;
@@ -184,6 +190,7 @@ public final class MainActivity extends Activity {
     private int overrideFrostPct=-1;
     private final OvershootInterpolator liquidOvershoot=new OvershootInterpolator(0.75f);
     private final DecelerateInterpolator crispDecel=new DecelerateInterpolator(1.6f);
+    private final android.view.animation.PathInterpolator silkEase=new android.view.animation.PathInterpolator(0.22f,1f,0.36f,1f);
     private String lastFocus="", moving="", imageTarget="", search="";
     private String homePageFocus="", allAppsPageFocus="";
     private int savedHomeScroll, savedAllAppsScroll;
@@ -315,6 +322,7 @@ public final class MainActivity extends Activity {
         phoneDropActive=false;
         handler.removeCallbacks(phoneDropNetworkTick);
         stopPhoneDrop();
+        stopMotionPreviewLoop();
         stopSpringStages();stopHeroVideo();handler.removeCallbacks(heroRotation);handler.removeCallbacks(idleClockTrigger);handler.removeCallbacks(wallpaperSlideshowTick);super.onPause();
     }
     @Override protected void onDestroy() {
@@ -4112,18 +4120,97 @@ public final class MainActivity extends Activity {
             @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
         };
     }
+    private static final String[][] MOTION_STYLE_CATALOG = {
+            {"§TRAVELLING PHYSICS", "", ""},
+            {"liquid",   "Liquid spring",        "CleanYourTV glide with subtle cushion"},
+            {"tilt",     "Spatial tilt",         "Apple TV 3D perspective banking & parallax"},
+            {"mercury",  "Liquid mercury",       "2D velocity surface-tension morph & seat"},
+            {"silk",     "Silk drift",           "Velvet cinema slow-glide with soft bloom"},
+            {"arc",      "Horizon arc",          "Parabolic lofted leap between icons"},
+            {"detent",   "Tactile detent",       "Swiss mechanical snap with crisp lock-in"},
+            {"levitate", "Breathing levitation", "Elevated glide with calm floating idle breath"},
+            {"whip",     "Kinetic whip",         "High-speed console sweep with directional bank"},
+            {"magnetic", "Magnetic",             "Stretching highlight that catches up"},
+            {"crisp",    "Crisp glide",          "Travelling focus with zero bounce"},
+            {"§STATIONARY & MINIMAL", "", ""},
+            {"bloom",    "Aura bloom",           "Stationary optical rack-focus & inward halo"},
+            {"soft",     "Soft lift",            "Gentle rise without bounce"},
+            {"classic",  "Classic",              "Stationary per-tile fade"},
+            {"instant",  "Instant",              "Immediate focus without movement"}
+    };
     private String focusMotionStyle() { return focusMotionStyle(false); }
-    private String focusMotionStyle(boolean allApps) { return store.value(sk(allApps,"focus_motion_style"),"liquid"); }
+    private String focusMotionStyle(boolean allApps) {
+        if(previewMotionStyleOverride!=null && isBladeActive && previewMotionScopeAllApps==allApps) {
+            return previewMotionStyleOverride;
+        }
+        return store.value(sk(allApps,"focus_motion_style"),"liquid");
+    }
     private boolean instantFocus(){return instantFocus(false);}
     private boolean instantFocus(boolean allApps){return "instant".equals(focusMotionStyle(allApps));}
     private boolean springFocusActive(){return springFocusActive(false);}
-    private boolean springFocusActive(boolean allApps){String s=focusMotionStyle(allApps);return "liquid".equals(s)||"crisp".equals(s)||"magnetic".equals(s);}
+    private boolean springFocusActive(boolean allApps){
+        String s=focusMotionStyle(allApps);
+        return "liquid".equals(s)||"tilt".equals(s)||"mercury".equals(s)||"silk".equals(s)
+                ||"arc".equals(s)||"detent".equals(s)||"levitate".equals(s)||"whip".equals(s)
+                ||"magnetic".equals(s)||"crisp".equals(s);
+    }
     private long focusDuration(int ms){return focusDuration(ms,false);}
     private long focusDuration(int ms,boolean allApps){return instantFocus(allApps)?0:Math.round(ms*100f/focusSpringSpeed(allApps));}
     private float focusLift(){return focusLift(false);}
-    private float focusLift(boolean allApps){return instantFocus(allApps)?0f:"soft".equals(focusMotionStyle(allApps))?-px(8):springFocusActive(allApps)?-px(4):0f;}
+    private float focusLift(boolean allApps){
+        String s=focusMotionStyle(allApps);
+        if("instant".equals(s) || "classic".equals(s)) return 0f;
+        if("levitate".equals(s)) return -px(9);
+        if("soft".equals(s)) return -px(8);
+        if("tilt".equals(s) || "silk".equals(s) || "arc".equals(s)) return -px(6);
+        if("mercury".equals(s) || "bloom".equals(s)) return -px(5);
+        if("detent".equals(s)) return -px(3);
+        return -px(4);
+    }
+    private float cameraDistPx() {
+        return 12000f * getResources().getDisplayMetrics().density;
+    }
+    private android.view.animation.Interpolator motionTileInterpolator(String motion,boolean useSpring) {
+        if("liquid".equals(motion) || "arc".equals(motion)) return liquidOvershoot;
+        if("silk".equals(motion) || "tilt".equals(motion) || "mercury".equals(motion)
+                || "levitate".equals(motion) || "bloom".equals(motion)) return silkEase;
+        return crispDecel;
+    }
+    private int motionTileDurationMs(String motion,boolean has,boolean useSpring) {
+        if("instant".equals(motion)) return 0;
+        if("detent".equals(motion)) return has?115:100;
+        if("whip".equals(motion)) return has?160:130;
+        if("silk".equals(motion)) return has?310:235;
+        if("levitate".equals(motion)) return has?260:195;
+        if("bloom".equals(motion)) return has?245:175;
+        if("tilt".equals(motion) || "mercury".equals(motion)) return has?235:175;
+        return has?(useSpring?220:140):(useSpring?170:140);
+    }
+    private float[] springPhysicsParams(String motion,boolean kinetic,float speedFactor) {
+        float k, zeta;
+        if("tilt".equals(motion)) { k=355f; zeta=0.80f; }
+        else if("mercury".equals(motion)) { k=275f; zeta=0.72f; }
+        else if("silk".equals(motion)) { k=195f; zeta=1.06f; }
+        else if("arc".equals(motion)) { k=330f; zeta=0.79f; }
+        else if("detent".equals(motion)) { k=640f; zeta=0.84f; }
+        else if("levitate".equals(motion)) { k=290f; zeta=0.86f; }
+        else if("whip".equals(motion)) { k=520f; zeta=0.78f; }
+        else if("magnetic".equals(motion)) { k=420f; zeta=0.88f; }
+        else if("crisp".equals(motion)) { k=490f; zeta=1.00f; }
+        else { k=kinetic?310f:340f; zeta=kinetic?0.70f:0.76f; }
+        return new float[]{k*speedFactor, zeta};
+    }
     private int motionStyleIndex(){return motionStyleIndex(false);}
-    private int motionStyleIndex(boolean allApps){String[] modes={"liquid","crisp","classic","soft","magnetic","instant"};String cur=focusMotionStyle(allApps);for(int i=0;i<modes.length;i++)if(modes[i].equals(cur))return i;return 0;}
+    private int motionStyleIndex(boolean allApps){
+        String cur=focusMotionStyle(allApps);
+        int idx=0;
+        for(String[] row:MOTION_STYLE_CATALOG){
+            if(row[0].startsWith("§")) continue;
+            if(row[0].equals(cur)) return idx;
+            idx++;
+        }
+        return 0;
+    }
     private int focusSpringSpeed() { return focusSpringSpeed(false); }
     private int focusSpringSpeed(boolean allApps) { return Math.max(50,Math.min(150,store.number(sk(allApps,"focus_spring_speed"),100))); }
     private String focusGlassStyle() { return focusGlassStyle(false); }
@@ -4163,7 +4250,10 @@ public final class MainActivity extends Activity {
         if(instantFocus(scopeAllApps))return 1f;
         int m=focusZoomMode(scopeAllApps);
         float homeScale=m==0?1.06f:m==2?1.17f:1.12f;
-        if("soft".equals(focusMotionStyle(scopeAllApps)))homeScale=Math.min(homeScale,1.08f);
+        String style=focusMotionStyle(scopeAllApps);
+        if("soft".equals(style)) homeScale=Math.min(homeScale,1.08f);
+        else if("silk".equals(style)) homeScale=Math.min(homeScale,1.11f);
+        else if("levitate".equals(style)) homeScale=Math.min(1.18f,homeScale+0.015f);
         return cardLayout?Math.min(1.09f,1f+(homeScale-1f)*0.72f):homeScale;
     }
     private String focusZoomName() { return focusZoomName(false); }
@@ -4171,7 +4261,10 @@ public final class MainActivity extends Activity {
     private String focusMotionStyleName() { return focusMotionStyleName(false); }
     private String focusMotionStyleName(boolean allApps) {
         String s=focusMotionStyle(allApps);
-        return "soft".equals(s)?"Soft lift":"magnetic".equals(s)?"Magnetic":"instant".equals(s)?"Instant":"crisp".equals(s)?"Crisp glide":"classic".equals(s)?"Classic":"Liquid spring";
+        for(String[] row:MOTION_STYLE_CATALOG) {
+            if(!row[0].startsWith("§") && row[0].equals(s)) return row[1];
+        }
+        return "Liquid spring";
     }
     private String focusGlassStyleName() { return focusGlassStyleName(false); }
     private String focusGlassStyleName(boolean allApps) {
@@ -4736,14 +4829,19 @@ public final class MainActivity extends Activity {
         final boolean oval;
         final boolean scopeAllApps;
         View activeSlot;
+        View activePicture;
         float cx, cy, vx, vy, targetX, targetY;
         int startColor, targetColor, currentColor;
         float colorT=1f;
         int glowW, glowH, glassW, glassH, glassPad;
         float zoomedR=1f, glassCardCorner;
         boolean shown, running;
+        boolean glowActiveNow;
         long lastFrameNanos;
         int overrideSpeedPct=-1;
+        float idlePhase;
+        boolean detentLocked;
+        float detentTimer, detentScale=1f;
 
         SpringStage(View content,boolean isOval) {
             this(content,isOval,false);
@@ -4757,6 +4855,7 @@ public final class MainActivity extends Activity {
             this.glowView.setAlpha(0f);
             this.glassView.setAlpha(0f);
             this.glassView.setElevation(px(24));
+            this.glassView.setCameraDistance(cameraDistPx());
             this.host=new FrameLayout(MainActivity.this) {
                 @Override protected void onMeasure(int widthMeasureSpec,int heightMeasureSpec) {
                     contentChild.measure(widthMeasureSpec,heightMeasureSpec);
@@ -4822,8 +4921,27 @@ public final class MainActivity extends Activity {
                 glowView.setLayoutParams(new FrameLayout.LayoutParams(glowW,glowH));
             }
             boolean glowEnabled=ambientGlowEnabled(scopeAllApps) && !backgroundGlow() && glowCol!=0;
+            glowActiveNow=glowEnabled;
+
+            View nextPic=null;
+            if(iconSlot instanceof ViewGroup) {
+                ViewGroup sg=(ViewGroup)iconSlot;
+                for(int i=0;i<sg.getChildCount();i++) {
+                    View ch=sg.getChildAt(i);
+                    if("tile_picture".equals(ch.getTag())) { nextPic=ch; break; }
+                }
+            }
+            if(activePicture!=null && activePicture!=nextPic) {
+                activePicture=null;
+            }
+            activePicture=nextPic;
+            idlePhase=0f;
+            detentLocked=false;
+            detentTimer=0f;
+            detentScale=1f;
 
             targetX=tx; targetY=ty;
+            String motionNow=focusMotionStyle(scopeAllApps);
             if(!shown || glassView.getAlpha()<0.08f) {
                 stop();
                 cx=tx; cy=ty; vx=0f; vy=0f;
@@ -4843,6 +4961,7 @@ public final class MainActivity extends Activity {
                     glowView.setAlpha(0f);
                 }
                 shown=true;
+                if("levitate".equals(motionNow)) startSpring();
             } else {
                 glassView.animate().cancel();
                 glassView.setScaleX(1f); glassView.setScaleY(1f);
@@ -4870,9 +4989,15 @@ public final class MainActivity extends Activity {
                     glassView.configure(0,glassPad,glassCardCorner);
                 }
                 if(store.flag(sk(scopeAllApps,"focus_kinetic_momentum"), true)) {
-                    float dist = tx - cx;
-                    if(Math.abs(dist) > 1f) {
-                        vx += Math.signum(dist) * Math.min(600f, Math.abs(dist) * 1.8f);
+                    float distX = tx - cx;
+                    float distY = ty - cy;
+                    float mult = "whip".equals(motionNow)?2.25f:"silk".equals(motionNow)?0.70f:"detent".equals(motionNow)?1.45f:1.80f;
+                    float cap = "whip".equals(motionNow)?780f:"silk".equals(motionNow)?240f:"detent".equals(motionNow)?540f:600f;
+                    if(Math.abs(distX) > 1f) {
+                        vx += Math.signum(distX) * Math.min(cap, Math.abs(distX) * mult);
+                    }
+                    if(Math.abs(distY) > 1f) {
+                        vy += Math.signum(distY) * Math.min(cap * 0.75f, Math.abs(distY) * mult * 0.85f);
                     }
                 }
                 startSpring();
@@ -4883,7 +5008,12 @@ public final class MainActivity extends Activity {
             host.post(()->{
                 if(destroyed) return;
                 if(activeSlot==iconSlot && !tile.isFocused()) {
+                    stop();
                     activeSlot=null;
+                    activePicture=null;
+                    idlePhase=0f;
+                    detentTimer=0f; detentScale=1f;
+                    glassView.setRotation(0f); glassView.setRotationX(0f); glassView.setRotationY(0f);
                     glassView.animate().alpha(0f).scaleX(0.95f).scaleY(0.95f).setDuration(140)
                             .withEndAction(()->{ if(activeSlot==null) shown=false; }).start();
                     glowView.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(140).start();
@@ -4893,20 +5023,79 @@ public final class MainActivity extends Activity {
 
         void hideImmediate() {
             stop();
-            shown=false; activeSlot=null;
+            shown=false; activeSlot=null; activePicture=null;
+            idlePhase=0f; detentTimer=0f; detentScale=1f;
             glassView.animate().cancel(); glowView.animate().cancel();
+            glassView.setScaleX(1f); glassView.setScaleY(1f);
+            glassView.setRotation(0f); glassView.setRotationX(0f); glassView.setRotationY(0f);
+            glowView.setScaleX(1f); glowView.setScaleY(1f);
             glassView.setAlpha(0f); glowView.setAlpha(0f);
         }
 
         private void applyTranslations() {
-            glowView.setTranslationX(cx-glowW/2f);
-            glowView.setTranslationY(cy-glowH/2f);
-            glassView.setTranslationX(cx-glassW/2f);
-            glassView.setTranslationY(cy-glassH/2f);
-            if("magnetic".equals(focusMotionStyle(scopeAllApps))){
+            String motion=focusMotionStyle(scopeAllApps);
+            float gx=cx-glassW/2f, gy=cy-glassH/2f;
+            float glx=cx-glowW/2f, gly=cy-glowH/2f;
+            float sx=1f, sy=1f, rot=0f, rotX=0f, rotY=0f;
+            float glowSc=1f, glowAl=-1f;
+
+            if("tilt".equals(motion)) {
+                rotY=Math.max(-7.5f,Math.min(7.5f,vx*0.0055f));
+                rotX=Math.max(-6.5f,Math.min(6.5f,-vy*0.0055f));
+            } else if("mercury".equals(motion)) {
+                float nvx=Math.min(1f,Math.abs(vx)/2100f);
+                float nvy=Math.min(1f,Math.abs(vy)/2100f);
+                sx=1f+nvx*0.17f-nvy*0.07f;
+                sy=1f+nvy*0.17f-nvx*0.07f;
+            } else if("silk".equals(motion)) {
+                float spd=Math.min(1f,(float)Math.hypot(vx,vy)/1800f);
+                glowSc=1.06f+spd*0.06f;
+            } else if("arc".equals(motion)) {
+                float spd=(float)Math.hypot(vx,vy);
+                float maxLoft=px(20);
+                float loft=Math.min(maxLoft,spd*0.0105f);
+                float frac=loft/Math.max(1f,maxLoft);
+                gy-=loft;
+                gly-=loft*0.70f;
+                sx=1f+frac*0.048f;
+                sy=1f+frac*0.048f;
+            } else if("detent".equals(motion)) {
+                sx=detentScale;
+                sy=detentScale;
+            } else if("levitate".equals(motion)) {
+                float bob=(float)Math.sin(idlePhase)*px(2.4f);
+                float breath=0.5f-0.5f*(float)Math.cos(idlePhase);
+                gy+=bob;
+                gly+=bob;
+                glowSc=1.01f+breath*0.055f;
+                glowAl=0.90f+breath*0.10f;
+                if(activePicture!=null && Math.abs(vx)<2f && Math.abs(vy)<2f && idlePhase>0.01f) {
+                    activePicture.setTranslationY(focusLift(scopeAllApps)+bob);
+                }
+            } else if("whip".equals(motion)) {
+                rot=Math.max(-4.2f,Math.min(4.2f,vx*0.0022f));
+                float wStretch=Math.min(0.085f,Math.abs(vx)/3000f);
+                sx=1f+wStretch;
+                sy=1f-wStretch*0.22f;
+            } else if("magnetic".equals(motion)) {
                 float stretch=Math.min(.16f,Math.abs(targetX-cx)/Math.max(1,glassW)*.14f);
-                glassView.setScaleX(1f+stretch);glassView.setScaleY(1f-stretch*.3f);
+                sx=1f+stretch; sy=1f-stretch*.3f;
             }
+
+            glowView.setTranslationX(glx);
+            glowView.setTranslationY(gly);
+            glowView.setScaleX(glowSc);
+            glowView.setScaleY(glowSc);
+            if(glowAl>=0f && glowActiveNow && glowView.getAlpha()>0.25f) {
+                glowView.setAlpha(glowAl);
+            }
+            glassView.setTranslationX(gx);
+            glassView.setTranslationY(gy);
+            glassView.setScaleX(sx);
+            glassView.setScaleY(sy);
+            glassView.setRotation(rot);
+            glassView.setRotationX(rotX);
+            glassView.setRotationY(rotY);
         }
 
         private void startSpring() {
@@ -4930,12 +5119,12 @@ public final class MainActivity extends Activity {
             lastFrameNanos=frameTimeNanos;
 
             String motion=focusMotionStyle(scopeAllApps);
-            boolean crisp="crisp".equals(motion);
             boolean kinetic=store.flag(sk(scopeAllApps,"focus_kinetic_momentum"), true);
             int speedPct=overrideSpeedPct>0?overrideSpeedPct:focusSpringSpeed(scopeAllApps);
             float speedFactor=(float)Math.pow(speedPct/100.0,1.45);
-            float stiffness=("magnetic".equals(motion)?420f:crisp?490f:kinetic?310f:340f)*speedFactor;
-            float zeta="magnetic".equals(motion)?.88f:crisp?1.0f:kinetic?.70f:.76f;
+            float[] sp=springPhysicsParams(motion,kinetic,speedFactor);
+            float stiffness=sp[0];
+            float zeta=sp[1];
             float damping=2f*zeta*(float)Math.sqrt(stiffness);
 
             int steps=Math.max(1,(int)Math.ceil(dt/0.008f));
@@ -4946,8 +5135,21 @@ public final class MainActivity extends Activity {
                 vx+=ax*h; vy+=ay*h;
                 cx+=vx*h; cy+=vy*h;
             }
-            applyTranslations();
-            if(this==homeSpringStage && glassRefractionEnabled()) refreshIconGlassSurfaces();
+
+            if("detent".equals(motion)) {
+                float dist=(float)Math.hypot(targetX-cx,targetY-cy);
+                if(!detentLocked && dist<Math.max(px(14),glassW*0.14f)) {
+                    detentLocked=true;
+                    detentTimer=0.095f;
+                }
+                if(detentTimer>0f) {
+                    detentTimer=Math.max(0f,detentTimer-dt);
+                    float p=detentTimer/0.095f;
+                    detentScale=1f-(float)Math.sin(p*Math.PI)*0.026f;
+                } else {
+                    detentScale=1f;
+                }
+            }
 
             if(colorT<1f && targetColor!=0) {
                 colorT=Math.min(1f,colorT+dt/0.18f);
@@ -4962,9 +5164,22 @@ public final class MainActivity extends Activity {
                     && Math.abs(vx)<3f && Math.abs(vy)<3f;
             if(posSettled && colorT>=1f) {
                 cx=targetX; cy=targetY; vx=0f; vy=0f;
-                applyTranslations();
-                running=false;
+                if("levitate".equals(motion) && shown && activeSlot!=null) {
+                    idlePhase+=dt*1.95f;
+                    if(idlePhase>(float)(Math.PI*2.0)) idlePhase-=(float)(Math.PI*2.0);
+                    applyTranslations();
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else if("detent".equals(motion) && detentTimer>0f) {
+                    applyTranslations();
+                    Choreographer.getInstance().postFrameCallback(this);
+                } else {
+                    detentScale=1f;
+                    applyTranslations();
+                    running=false;
+                }
             } else {
+                applyTranslations();
+                if(this==homeSpringStage && glassRefractionEnabled()) refreshIconGlassSurfaces();
                 Choreographer.getInstance().postFrameCallback(this);
             }
         }
@@ -4993,6 +5208,7 @@ public final class MainActivity extends Activity {
         int spread=px(allApps?Math.round(rawRad*0.68f):rawRad);
         float baseR=Math.min(width,height)/2f;
         View glow=new View(this);
+        glow.setTag("tile_glow");
         glow.setBackground(iconGlowDrawable(glowColor,!allApps,baseR,spread,glowIntensity(scopeAllApps)));
         glow.setAlpha(0f);
         glow.setVisibility(View.INVISIBLE);
@@ -5165,33 +5381,59 @@ public final class MainActivity extends Activity {
         tile.setContentDescription(name(pkg)+(recent?" recent app":allApps?"":" home app"));
         tile.setOnFocusChangeListener((v,has)->{
             boolean useSpring=springFocusActive(scopeAllApps);
+            String motion=focusMotionStyle(scopeAllApps);
             float zoom=focusZoomScale(allApps,scopeAllApps);
-            boolean liquid="liquid".equals(focusMotionStyle(scopeAllApps));
-            android.view.animation.Interpolator interp=useSpring&&liquid?liquidOvershoot:crispDecel;
-            int dur=has?(useSpring?220:140):(useSpring?170:140);
+            android.view.animation.Interpolator interp=motionTileInterpolator(motion,useSpring);
+            int dur=motionTileDurationMs(motion,has,useSpring);
+            boolean bloom="bloom".equals(motion);
+            boolean tilt="tilt".equals(motion);
+            boolean whip="whip".equals(motion);
+            boolean levitate="levitate".equals(motion);
 
-            tile.animate().translationZ(has?px(16):0).setDuration(focusDuration(dur,scopeAllApps)).start();
+            tile.animate().translationZ(has?px(levitate?20:16):0).setDuration(focusDuration(dur,scopeAllApps)).start();
             picture.setBackground((!allApps&&(artwork.isEmpty()||tileFrameless))?new ColorDrawable(Color.TRANSPARENT):glassSurface(picture,!allApps,bannerStyle,has&&!useSpring,surfaceTint));
             picture.invalidate();
+            picture.animate().cancel();
+            if(has && tilt) {
+                picture.setCameraDistance(cameraDistPx());
+                picture.setRotationY(lastUserNavDir*5.2f);
+            } else if(has && whip) {
+                picture.setRotation(lastUserNavDir*2.2f);
+            }
             picture.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
                     .translationY(has?focusLift(scopeAllApps):0f)
-                    .translationZ(has?px(12):0)
+                    .translationZ(has?px(levitate?16:12):0)
+                    .rotation(0f).rotationX(0f).rotationY(0f)
                     .setInterpolator(interp).setDuration(focusDuration(dur,scopeAllApps)).start();
 
             boolean movingNow=!moving.isEmpty() && moving.equals(pkg);
             boolean showStaticRing=movingNow || (has && !useSpring && !"none".equals(focusGlassStyle(scopeAllApps)));
             focusRing.setElevation(px(movingNow?26:20));
             focusRing.setVisibility(showStaticRing?View.VISIBLE:View.GONE);
-            focusRing.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
-                    .translationY(has?focusLift(scopeAllApps):0f)
-                    .setInterpolator(interp).setDuration(focusDuration(dur,scopeAllApps)).start();
+            focusRing.animate().cancel();
+            if(has && showStaticRing && bloom) {
+                focusRing.setAlpha(0f);
+                focusRing.setScaleX(zoom*1.065f); focusRing.setScaleY(zoom*1.065f);
+                focusRing.setTranslationY(focusLift(scopeAllApps));
+                focusRing.animate().alpha(1f).scaleX(zoom).scaleY(zoom)
+                        .translationY(focusLift(scopeAllApps)).rotation(0f).rotationY(0f)
+                        .setInterpolator(silkEase).setDuration(focusDuration(220,scopeAllApps)).start();
+            } else {
+                focusRing.setAlpha(1f);
+                focusRing.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
+                        .translationY(has?focusLift(scopeAllApps):0f).rotation(0f).rotationY(0f)
+                        .setInterpolator(interp).setDuration(focusDuration(dur,scopeAllApps)).start();
+            }
             if(showStaticRing) focusRing.invalidate();
 
             if(!instantFocus(scopeAllApps)&&store.flag(sk(scopeAllApps,"focus_parallax"),true) && (!allApps || bannerStyle)) {
-                image.animate().scaleX(has&&!instantFocus(scopeAllApps)?1.045f:1f).scaleY(has&&!instantFocus(scopeAllApps)?1.045f:1f)
-                        .setInterpolator(crispDecel).setDuration(focusDuration(has?280:180,scopeAllApps)).start();
+                image.animate().cancel();
+                if(has && tilt) image.setTranslationX(lastUserNavDir*px(4));
+                float imgScale=has?(bloom||tilt?1.06f:1.045f):1f;
+                image.animate().scaleX(imgScale).scaleY(imgScale).translationX(0f)
+                        .setInterpolator(bloom||tilt?silkEase:crispDecel).setDuration(focusDuration(has?(bloom?300:280):180,scopeAllApps)).start();
             } else {
-                image.setScaleX(1f); image.setScaleY(1f);
+                image.setScaleX(1f); image.setScaleY(1f); image.setTranslationX(0f);
             }
 
             if(showCaptionRole) {
@@ -5222,7 +5464,14 @@ public final class MainActivity extends Activity {
                 boolean showGlow=has&&ambientGlowEnabled(scopeAllApps)&&!backgroundGlow()&&glowColor!=0;
                 if(showGlow) {
                     glow.setVisibility(View.VISIBLE);
-                    glow.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(focusDuration(180,scopeAllApps)).start();
+                    glow.animate().cancel();
+                    if(bloom) {
+                        glow.setAlpha(0f);
+                        glow.setScaleX(1.28f); glow.setScaleY(1.28f);
+                        glow.animate().alpha(1f).scaleX(1.14f).scaleY(1.14f).setInterpolator(silkEase).setDuration(focusDuration(260,scopeAllApps)).start();
+                    } else {
+                        glow.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(focusDuration(180,scopeAllApps)).start();
+                    }
                 } else {
                     glow.animate().alpha(0f).scaleX(0.92f).scaleY(0.92f).setDuration(focusDuration(130,scopeAllApps))
                         .withEndAction(()->{if(!tile.isFocused())glow.setVisibility(View.INVISIBLE);}).start();
@@ -5415,7 +5664,9 @@ public final class MainActivity extends Activity {
         }
         void hideImmediate() {
             stop(); shown=false; activeItem=null;
-            lens.animate().cancel(); lens.setAlpha(0f);
+            lens.animate().cancel();
+            lens.setScaleX(1f); lens.setScaleY(1f); lens.setRotation(0f); lens.setRotationY(0f); lens.setTranslationY(0f);
+            lens.setAlpha(0f);
         }
         private void apply() {
             int curW=Math.max(1,Math.round(w));
@@ -5423,11 +5674,26 @@ public final class MainActivity extends Activity {
                 lens.getLayoutParams().width=curW;
                 lens.requestLayout();
             }
-            lens.setTranslationX(x);
-            if("magnetic".equals(focusMotionStyle())){
+            String motion=focusMotionStyle();
+            float sx=1f, sy=1f, rot=0f, rotY=0f, ty=0f;
+            if("magnetic".equals(motion)){
                 float stretch=Math.min(.14f,Math.abs(targetX-x)/Math.max(1,w)*.12f);
-                lens.setScaleX(1f+stretch);lens.setScaleY(1f-stretch*.25f);
+                sx=1f+stretch; sy=1f-stretch*.25f;
+            } else if("mercury".equals(motion)) {
+                float stretch=Math.min(.16f,Math.abs(vx)/2400f);
+                sx=1f+stretch; sy=1f-stretch*.28f;
+            } else if("tilt".equals(motion)) {
+                lens.setCameraDistance(cameraDistPx());
+                rotY=Math.max(-6f,Math.min(6f,vx*0.0045f));
+            } else if("whip".equals(motion)) {
+                rot=Math.max(-2.6f,Math.min(2.6f,vx*0.0014f));
+            } else if("arc".equals(motion)) {
+                ty=-Math.min(px(10),Math.abs(vx)*0.0055f);
             }
+            lens.setTranslationX(x);
+            lens.setTranslationY(ty);
+            lens.setScaleX(sx); lens.setScaleY(sy);
+            lens.setRotation(rot); lens.setRotationY(rotY);
         }
         void stop() {
             if(running) { running=false; Choreographer.getInstance().removeFrameCallback(this); }
@@ -5436,10 +5702,11 @@ public final class MainActivity extends Activity {
             if(!running || destroyed) { running=false; return; }
             float dt=lastNanos==0L?0.016f:Math.min(0.034f,Math.max(0.001f,(nanos-lastNanos)*1e-9f));
             lastNanos=nanos;
-            boolean crisp="crisp".equals(focusMotionStyle());
+            String motion=focusMotionStyle();
             float speedFactor=(float)Math.pow(focusSpringSpeed()/100.0,1.45);
-            float k=("magnetic".equals(focusMotionStyle())?420f:crisp?490f:340f)*speedFactor;
-            float c=2f*("magnetic".equals(focusMotionStyle())?.88f:crisp?1.0f:.78f)*(float)Math.sqrt(k);
+            float[] sp=springPhysicsParams(motion,store.flag("focus_kinetic_momentum",true),speedFactor);
+            float k=sp[0];
+            float c=2f*sp[1]*(float)Math.sqrt(k);
             int steps=Math.max(1,(int)Math.ceil(dt/0.008f));
             float h=dt/steps;
             for(int i=0;i<steps;i++) {
@@ -5768,25 +6035,40 @@ public final class MainActivity extends Activity {
 
                     card.setOnFocusChangeListener((v,has)->{
                         boolean useSpring=springFocusActive();
+                        String motion=focusMotionStyle();
                         float zoom=focusZoomScale(true);
-                        boolean liquid="liquid".equals(focusMotionStyle());
-                        android.view.animation.Interpolator interp=useSpring&&liquid?liquidOvershoot:crispDecel;
-                        int dur=has?(useSpring?220:140):(useSpring?170:140);
+                        android.view.animation.Interpolator interp=motionTileInterpolator(motion,useSpring);
+                        int dur=motionTileDurationMs(motion,has,useSpring);
+                        boolean bloom="bloom".equals(motion);
+                        boolean tilt="tilt".equals(motion);
+                        boolean whip="whip".equals(motion);
+                        boolean levitate="levitate".equals(motion);
 
-                        card.animate().translationZ(has?px(16):0).setDuration(focusDuration(dur)).start();
+                        card.animate().translationZ(has?px(levitate?20:16):0).setDuration(focusDuration(dur)).start();
                         picture.setBackground(glassSurface(picture,false,true,has&&!useSpring,surfaceTint));
                         picture.invalidate();
+                        picture.animate().cancel();
+                        if(has && tilt) {
+                            picture.setCameraDistance(cameraDistPx());
+                            picture.setRotationY(lastUserNavDir*4.5f);
+                        } else if(has && whip) {
+                            picture.setRotation(lastUserNavDir*1.9f);
+                        }
                         picture.animate().scaleX(has?zoom:1f).scaleY(has?zoom:1f)
                                 .translationY(has?focusLift():0f)
-                                .translationZ(has?px(12):0)
+                                .translationZ(has?px(levitate?16:12):0)
+                                .rotation(0f).rotationX(0f).rotationY(0f)
                                 .setInterpolator(interp).setDuration(focusDuration(dur)).start();
 
                         if(imgRef[0]!=null) {
                             if(!instantFocus()&&store.flag("focus_parallax",true)) {
-                                imgRef[0].animate().scaleX(has&&!instantFocus()?1.045f:1f).scaleY(has&&!instantFocus()?1.045f:1f)
-                                        .setInterpolator(crispDecel).setDuration(focusDuration(has?280:180)).start();
+                                imgRef[0].animate().cancel();
+                                if(has && tilt) imgRef[0].setTranslationX(lastUserNavDir*px(4));
+                                float imgSc=has?(bloom||tilt?1.06f:1.045f):1f;
+                                imgRef[0].animate().scaleX(imgSc).scaleY(imgSc).translationX(0f)
+                                        .setInterpolator(bloom||tilt?silkEase:crispDecel).setDuration(focusDuration(has?(bloom?300:280):180)).start();
                             } else {
-                                imgRef[0].setScaleX(1f); imgRef[0].setScaleY(1f);
+                                imgRef[0].setScaleX(1f); imgRef[0].setScaleY(1f); imgRef[0].setTranslationX(0f);
                             }
                         }
 
@@ -5813,8 +6095,13 @@ public final class MainActivity extends Activity {
                             glow.setVisibility(showGlow?View.VISIBLE:View.INVISIBLE);
                             glow.animate().cancel();
                             if(showGlow) {
-                                glow.setScaleX(0.88f); glow.setScaleY(0.88f);
-                                glow.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(focusDuration(180)).start();
+                                if(bloom) {
+                                    glow.setAlpha(0f); glow.setScaleX(1.22f); glow.setScaleY(1.22f);
+                                    glow.animate().alpha(1f).scaleX(1f).scaleY(1f).setInterpolator(silkEase).setDuration(focusDuration(250)).start();
+                                } else {
+                                    glow.setScaleX(0.88f); glow.setScaleY(0.88f);
+                                    glow.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(focusDuration(180)).start();
+                                }
                             } else {
                                 glow.setAlpha(0f);
                             }
@@ -6269,7 +6556,7 @@ public final class MainActivity extends Activity {
         add(labels,actions,"@sparkles|Luma Settings",this::lumaSettingsMenu);
         add(labels,actions,"@settings|All TV Settings",()->openSystemIntent(Settings.ACTION_SETTINGS));
         add(labels,actions,"@heart|Support the Developer",this::supportDeveloperMenu);
-        add(labels,actions,"@wifi|Customize Your Launcher from Your Phone",()->phoneDropPanel(this::settingsMenu));
+        add(labels,actions,"@wifi|Customize from Phone\nScan QR · Live studio & wallpapers",()->phoneDropPanel(this::settingsMenu));
         menu("Settings",labels,actions,null);
     }
     private void appLayoutMenu(Runnable back) {
@@ -7430,26 +7717,177 @@ public final class MainActivity extends Activity {
         else outline.setRoundRect(0, 0, w, h, Math.round(rad));
     }
 
-    private void clearStageFocusPreview() {
-        View prev=bladePreviewTile;
-        bladePreviewTile=null;
-        if(prev instanceof ViewGroup && ((ViewGroup)prev).getChildCount()>0) {
-            View slot=((ViewGroup)prev).getChildAt(0);
-            if(slot instanceof ViewGroup) {
-                ViewGroup sg=(ViewGroup)slot;
-                for(int i=0;i<sg.getChildCount();i++) {
-                    View ch=sg.getChildAt(i);
-                    Object tag=ch.getTag();
-                    if("tile_picture".equals(tag)) {
-                        ch.animate().cancel();
-                        ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f); ch.setTranslationZ(0f);
-                    } else if("tile_focus_ring".equals(tag)) {
-                        ch.animate().cancel();
-                        ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f);
-                        ch.setVisibility(View.GONE);
+    private void resetPreviewTile(View tile) {
+        if(!(tile instanceof ViewGroup) || ((ViewGroup)tile).getChildCount()==0) return;
+        View slot=((ViewGroup)tile).getChildAt(0);
+        if(!(slot instanceof ViewGroup)) return;
+        ViewGroup sg=(ViewGroup)slot;
+        for(int i=0;i<sg.getChildCount();i++) {
+            View ch=sg.getChildAt(i);
+            Object tag=ch.getTag();
+            if("tile_picture".equals(tag)) {
+                ch.animate().cancel();
+                ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f); ch.setTranslationZ(0f);
+                ch.setRotation(0f); ch.setRotationX(0f); ch.setRotationY(0f);
+            } else if("tile_focus_ring".equals(tag)) {
+                ch.animate().cancel();
+                ch.setScaleX(1f); ch.setScaleY(1f); ch.setTranslationY(0f);
+                ch.setRotation(0f); ch.setRotationX(0f); ch.setRotationY(0f);
+                ch.setAlpha(1f);
+                ch.setVisibility(View.GONE);
+            } else if("tile_glow".equals(tag)) {
+                ch.animate().cancel();
+                ch.setAlpha(0f); ch.setScaleX(1f); ch.setScaleY(1f);
+                ch.setVisibility(View.INVISIBLE);
+            }
+        }
+    }
+
+    private void stopMotionPreviewLoop() {
+        if(motionPreviewTick!=null) {
+            handler.removeCallbacks(motionPreviewTick);
+            motionPreviewTick=null;
+        }
+        previewMotionStyleOverride=null;
+        motionStyleRowIds=null;
+        if(motionPreviewPrevTile!=null) {
+            resetPreviewTile(motionPreviewPrevTile);
+            motionPreviewPrevTile=null;
+        }
+    }
+
+    private void startMotionPreviewLoop(boolean targetAllApps, String previewStyle) {
+        if(motionPreviewTick!=null) {
+            handler.removeCallbacks(motionPreviewTick);
+            motionPreviewTick=null;
+        }
+        previewMotionStyleOverride=previewStyle;
+        previewMotionScopeAllApps=targetAllApps;
+        if(destroyed || !isBladeActive || drawer!=targetAllApps || appViews.isEmpty()) return;
+        final int idxA=appViews.size()>=3?1:0;
+        final int idxB=appViews.size()>=3?2:(appViews.size()>=2?1:0);
+        final View tileA=appViews.get(idxA);
+        final View tileB=appViews.get(idxB);
+        if(bladePreviewTile==tileA) motionPreviewStep=1;
+        else if(bladePreviewTile==tileB) motionPreviewStep=0;
+        else motionPreviewStep=0;
+        final Runnable[] runner={null};
+        runner[0]=()->{
+            if(destroyed || !isBladeActive || drawer!=targetAllApps || motionPreviewTick!=runner[0]) return;
+            View active=(motionPreviewStep%2==0)?tileA:tileB;
+            View other=(active==tileA)?tileB:tileA;
+            int dir=(active==tileB)?1:-1;
+            if(other!=active && other instanceof ViewGroup && ((ViewGroup)other).getChildCount()>0) {
+                View oSlot=((ViewGroup)other).getChildAt(0);
+                if(oSlot instanceof ViewGroup) {
+                    ViewGroup osg=(ViewGroup)oSlot;
+                    for(int i=0;i<osg.getChildCount();i++) {
+                        View ch=osg.getChildAt(i);
+                        Object tag=ch.getTag();
+                        if("tile_picture".equals(tag)) {
+                            ch.animate().cancel();
+                            ch.animate().scaleX(1f).scaleY(1f).translationY(0f).translationZ(0f)
+                                    .rotation(0f).rotationX(0f).rotationY(0f)
+                                    .setInterpolator(crispDecel).setDuration(focusDuration(160,targetAllApps)).start();
+                        } else if("tile_focus_ring".equals(tag)) {
+                            ch.animate().cancel();
+                            ch.setVisibility(View.GONE);
+                        } else if("tile_glow".equals(tag)) {
+                            ch.animate().cancel();
+                            ch.animate().alpha(0f).setDuration(focusDuration(120,targetAllApps))
+                                    .withEndAction(()->ch.setVisibility(View.INVISIBLE)).start();
+                        }
                     }
                 }
             }
+            if(motionPreviewPrevTile!=null && motionPreviewPrevTile!=active && motionPreviewPrevTile!=other) {
+                resetPreviewTile(motionPreviewPrevTile);
+            }
+            motionPreviewPrevTile=other;
+            bladePreviewTile=active;
+            if(!(active instanceof ViewGroup) || ((ViewGroup)active).getChildCount()==0) return;
+            View iconSlot=((ViewGroup)active).getChildAt(0);
+            if(!(iconSlot instanceof ViewGroup)) return;
+            int w=iconSlot.getWidth(), h=iconSlot.getHeight();
+            if(w<=0 || h<=0) return;
+            String pkg=active.getTag() instanceof String?(String)active.getTag():"";
+            String motion=focusMotionStyle(targetAllApps);
+            boolean useSpring=springFocusActive(targetAllApps);
+            boolean bloom="bloom".equals(motion);
+            boolean tilt="tilt".equals(motion);
+            boolean whip="whip".equals(motion);
+            boolean levitate="levitate".equals(motion);
+            float zoom=focusZoomScale(targetAllApps,targetAllApps);
+            float lift=focusLift(targetAllApps);
+            android.view.animation.Interpolator interp=motionTileInterpolator(motion,useSpring);
+            int dur=motionTileDurationMs(motion,true,useSpring);
+            int glowCol=resolveGlowColor(pkg,targetAllApps);
+
+            ViewGroup sg=(ViewGroup)iconSlot;
+            for(int i=0;i<sg.getChildCount();i++) {
+                View ch=sg.getChildAt(i);
+                Object tag=ch.getTag();
+                if("tile_picture".equals(tag)) {
+                    ch.animate().cancel();
+                    if(tilt) { ch.setCameraDistance(cameraDistPx()); ch.setRotationY(dir*5.2f); }
+                    else if(whip) { ch.setRotation(dir*2.2f); }
+                    else { ch.setRotation(0f); ch.setRotationY(0f); }
+                    ch.animate().scaleX(zoom).scaleY(zoom).translationY(lift)
+                            .translationZ(px(levitate?16:12)).rotation(0f).rotationX(0f).rotationY(0f)
+                            .setInterpolator(interp).setDuration(focusDuration(dur,targetAllApps)).start();
+                } else if("tile_focus_ring".equals(tag)) {
+                    boolean showStatic=!useSpring && !"none".equals(focusGlassStyle(targetAllApps));
+                    ch.animate().cancel();
+                    ch.setVisibility(showStatic?View.VISIBLE:View.GONE);
+                    if(showStatic) {
+                        if(bloom) {
+                            ch.setAlpha(0f); ch.setScaleX(zoom*1.065f); ch.setScaleY(zoom*1.065f); ch.setTranslationY(lift);
+                            ch.animate().alpha(1f).scaleX(zoom).scaleY(zoom).translationY(lift)
+                                    .setInterpolator(silkEase).setDuration(focusDuration(220,targetAllApps)).start();
+                        } else {
+                            ch.setAlpha(1f);
+                            ch.animate().scaleX(zoom).scaleY(zoom).translationY(lift)
+                                    .setInterpolator(interp).setDuration(focusDuration(dur,targetAllApps)).start();
+                        }
+                        ch.invalidate();
+                    }
+                } else if("tile_glow".equals(tag)) {
+                    boolean showStaticGlow=!useSpring && ambientGlowEnabled(targetAllApps) && !backgroundGlow() && glowCol!=0;
+                    ch.animate().cancel();
+                    if(showStaticGlow) {
+                        ch.setVisibility(View.VISIBLE);
+                        if(bloom) {
+                            ch.setAlpha(0f); ch.setScaleX(1.28f); ch.setScaleY(1.28f);
+                            ch.animate().alpha(1f).scaleX(1.14f).scaleY(1.14f).setInterpolator(silkEase).setDuration(focusDuration(260,targetAllApps)).start();
+                        } else {
+                            ch.animate().alpha(1f).scaleX(1.15f).scaleY(1.15f).setDuration(focusDuration(180,targetAllApps)).start();
+                        }
+                    } else {
+                        ch.setAlpha(0f); ch.setVisibility(View.INVISIBLE);
+                    }
+                }
+            }
+            SpringStage stage=targetAllApps?(recentSection!=null && views.get("recent."+pkg)==active?recentSpringStage:drawerSpringStage):homeSpringStage;
+            if(useSpring && stage!=null) {
+                stage.commitTarget(iconSlot,w,h,glowCol);
+            } else if(stage!=null) {
+                stage.hideImmediate();
+            }
+            motionPreviewStep++;
+            int cadence="levitate".equals(motion)?1850:"silk".equals(motion)?1450:1150;
+            handler.postDelayed(runner[0],cadence);
+        };
+        motionPreviewTick=runner[0];
+        handler.postDelayed(runner[0],90);
+    }
+
+    private void clearStageFocusPreview() {
+        View prev=bladePreviewTile;
+        bladePreviewTile=null;
+        resetPreviewTile(prev);
+        if(motionPreviewPrevTile!=null) {
+            resetPreviewTile(motionPreviewPrevTile);
+            motionPreviewPrevTile=null;
         }
     }
 
@@ -7511,6 +7949,7 @@ public final class MainActivity extends Activity {
     }
 
     private void hideActivePreviewStages() {
+        stopMotionPreviewLoop();
         clearStageFocusPreview();
         if (homeSpringStage != null) homeSpringStage.hideImmediate();
         if (drawerSpringStage != null) drawerSpringStage.hideImmediate();
@@ -8195,6 +8634,51 @@ public final class MainActivity extends Activity {
         });
         menu("Focus motion & border",labels,actions,back);
     }
+    private void motionStyleChoice(boolean allApps, Runnable back) {
+        final String title = allApps ? "All Apps motion style" : "Home motion style";
+        String curStyle = store.value(sk(allApps, "focus_motion_style"), "liquid");
+        if (!menuScrollHistory.containsKey(title)) {
+            for (int i = 0; i < MOTION_STYLE_CATALOG.length; i++) {
+                if (curStyle.equals(MOTION_STYLE_CATALOG[i][0])) {
+                    menuScrollHistory.put(title, new int[]{i, 0});
+                    break;
+                }
+            }
+        }
+        final Runnable[] self = new Runnable[1];
+        self[0] = () -> {
+            String active = store.value(sk(allApps, "focus_motion_style"), "liquid");
+            List<String> labels = new ArrayList<>();
+            List<Runnable> actions = new ArrayList<>();
+            List<String> rowIds = new ArrayList<>();
+            for (String[] row : MOTION_STYLE_CATALOG) {
+                if (row[0].startsWith("§")) {
+                    add(labels, actions, row[0], null);
+                    rowIds.add(null);
+                } else {
+                    final String key = row[0];
+                    final String display = row[1] + " · " + row[2];
+                    rowIds.add(key);
+                    add(labels, actions, (key.equals(active) ? "✓ " : "○ ") + display, () -> {
+                        store.set(sk(allApps, "focus_motion_style"), key);
+                        previewMotionStyleOverride = key;
+                        rebuildContentInPlace();
+                        startMotionPreviewLoop(allApps, key);
+                        self[0].run();
+                    });
+                }
+            }
+            motionStyleRowIds = rowIds;
+            previewMotionScopeAllApps = allApps;
+            menu(title, labels, actions, () -> {
+                hideActivePreviewStages();
+                if (back != null) back.run();
+            });
+            startMotionPreviewLoop(allApps, previewMotionStyleOverride != null ? previewMotionStyleOverride : active);
+        };
+        self[0].run();
+    }
+
     private void focusMotionSectionMenu(boolean allApps,Runnable back) {
         String glass=focusGlassStyle(allApps);
         int zoomIdx=focusZoomMode(allApps);
@@ -8214,19 +8698,7 @@ public final class MainActivity extends Activity {
                 allApps?"Restore All Apps focus defaults":"Restore Home focus defaults"),
                 Arrays.asList(
                         null,
-                        ()->choice(allApps?"All Apps motion style":"Home motion style",new String[]{
-                                "Liquid spring · CleanYourTV glide with subtle cushion",
-                                "Crisp glide · Travelling focus with zero bounce",
-                                "Classic · Stationary per-tile fade",
-                                "Soft lift · Gentle rise without bounce",
-                                "Magnetic · Stretching highlight that catches up",
-                                "Instant · Immediate focus without movement"},
-                                motionStyleIndex(allApps),
-                                idx->{
-                                    store.set(sk(allApps,"focus_motion_style"),new String[]{"liquid","crisp","classic","soft","magnetic","instant"}[idx]);
-                                    rebuildContentInPlace();
-                                    previewFocusBorderOnStage(allApps);
-                                },()->{ hideActivePreviewStages(); focusMotionSectionMenu(allApps,back); }),
+                        ()->motionStyleChoice(allApps,()->focusMotionSectionMenu(allApps,back)),
                         ()->focusSpeedSliderDialog(allApps,back),
                         ()->{store.setFlag(sk(allApps,"focus_kinetic_momentum"),!store.flag(sk(allApps,"focus_kinetic_momentum"),true));focusMotionSectionMenu(allApps,back);},
                         null,
@@ -8352,10 +8824,19 @@ public final class MainActivity extends Activity {
             if(destroyed || previewSpringStage!=stage || !stage.host.isAttachedToWindow()) return;
             int idx=ping[0]%2;
             int other=1-idx;
+            int dir=idx==1?1:-1;
+            String mStyle=focusMotionStyle(allApps);
+            boolean useSp=springFocusActive(allApps);
             float z=focusZoomScale(false,allApps);
-            slots[idx].animate().scaleX(z).scaleY(z).translationY(focusLift(allApps)).setInterpolator("liquid".equals(focusMotionStyle(allApps))?liquidOvershoot:crispDecel).setDuration(focusDuration(220,allApps)).start();
-            slots[other].animate().scaleX(1f).scaleY(1f).translationY(0f).setInterpolator(crispDecel).setDuration(170).start();
-            if(springFocusActive(allApps))stage.commitTarget(slots[idx],pW,pH,idx==0?colA:colB);else stage.hideImmediate();
+            android.view.animation.Interpolator it=motionTileInterpolator(mStyle,useSp);
+            int dMs=motionTileDurationMs(mStyle,true,useSp);
+            slots[idx].animate().cancel();
+            if("tilt".equals(mStyle)) { slots[idx].setCameraDistance(cameraDistPx()); slots[idx].setRotationY(dir*5.2f); }
+            else if("whip".equals(mStyle)) { slots[idx].setRotation(dir*2.2f); }
+            else { slots[idx].setRotation(0f); slots[idx].setRotationY(0f); }
+            slots[idx].animate().scaleX(z).scaleY(z).translationY(focusLift(allApps)).rotation(0f).rotationY(0f).setInterpolator(it).setDuration(focusDuration(dMs,allApps)).start();
+            slots[other].animate().scaleX(1f).scaleY(1f).translationY(0f).rotation(0f).rotationY(0f).setInterpolator(crispDecel).setDuration(170).start();
+            if(useSp)stage.commitTarget(slots[idx],pW,pH,idx==0?colA:colB);else stage.hideImmediate();
             ping[0]++;
             handler.postDelayed(ticker[0],1150);
         };
@@ -8661,6 +9142,7 @@ public final class MainActivity extends Activity {
         sb.append("\"iconShape\":\"").append(jsonEscape(store.value("icon_shape","squircle"))).append("\",");
         sb.append("\"iconSize\":").append(store.number("icon_size_pct",100)).append(',');
         sb.append("\"focusBorderFit\":\"").append(jsonEscape(focusBorderFit())).append("\",");
+        sb.append("\"focusMotionStyle\":\"").append(jsonEscape(store.value("focus_motion_style","liquid"))).append("\",");
         sb.append("\"clockStyle\":\"").append(jsonEscape(store.value("clock_style","modern"))).append("\",");
         sb.append("\"soundPack\":\"").append(jsonEscape(sfx!=null?sfx.pack():store.value("ui_sounds_pack","wood"))).append("\",");
         sb.append("\"ambientGlow\":").append(store.flag("ambient_glow",false)).append(',');
@@ -8706,6 +9188,7 @@ public final class MainActivity extends Activity {
             String v=params.getOrDefault("val","");
             if(!k.isEmpty()) {
                 store.set(k,v);
+                if("focus_motion_style".equals(k)) previewMotionStyleOverride=null;
                 if(k.startsWith("icon_")) IconStylingEngine.clearCache();
                 if("ui_sounds_pack".equals(k)) {
                     if(UiSoundEngine.PACK_NONE.equals(v)) {
@@ -8821,6 +9304,9 @@ public final class MainActivity extends Activity {
             public void onSlideshowChanged(int minutes){
                 store.setNumber("wallpaper_interval_min",minutes);resetWallpaperSlideshowTimer();
                 if(phoneDropPanelListener!=null)phoneDropPanelListener.onSlideshowChanged(minutes);
+            }
+            public void onIdentityChanged(){
+                if(phoneDropAddressUi!=null)phoneDropAddressUi.run();
             }
             public String onStudioStateRequested(){
                 return buildStudioStateJson();
@@ -8963,143 +9449,481 @@ public final class MainActivity extends Activity {
     }
     private void phoneDropPanel(Runnable back) {
         ensurePhoneDrop();
-        LinearLayout box=new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
+        final boolean[] isPaired = new boolean[]{phoneDrop != null && phoneDrop.isPhoneConnected()};
+        final boolean[] detailsExpanded = new boolean[]{false};
 
-        // Live connection status pill
-        LinearLayout statusPill=new LinearLayout(this);
+        LinearLayout container = createBladeContainer("Customize from Phone", back);
+        ScrollView scrollView = scroll();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setClipChildren(false);
+        box.setClipToPadding(false);
+        box.setPadding(px(4), px(2), px(4), px(10));
+
+        // 1. Scannable Apple-style Live Connection Status Pill
+        final LinearLayout statusPill = new LinearLayout(this);
         statusPill.setOrientation(LinearLayout.HORIZONTAL);
         statusPill.setGravity(Gravity.CENTER_VERTICAL);
-        statusPill.setPadding(px(14),px(10),px(14),px(10));
-        statusPill.setBackground(shapeRadius(0x2238BDF8,0x447DD3FC,1,14));
-        View dot=new View(this);
-        dot.setBackground(shapeRadius(0xFF38BDF8,0,0,5));
-        LinearLayout.LayoutParams dp=new LinearLayout.LayoutParams(px(10),px(10));
-        dp.rightMargin=px(10);
-        statusPill.addView(dot,dp);
-        TextView statusTxt=text("Waiting for phone on same Wi-Fi…",17,0xFFE0F2FE);
-        statusTxt.setTypeface(medium);
-        statusPill.addView(statusTxt,new LinearLayout.LayoutParams(-1,-2));
-        box.addView(statusPill,new LinearLayout.LayoutParams(-1,-2));
+        statusPill.setPadding(px(14), px(10), px(14), px(10));
+        statusPill.setBackground(shapeRadius(0x52090D16, 0x26FFFFFF, 1, 22));
 
-        // Live preview strip reference (updated on upload)
-        final ImageView[] thumbRef={null};
-        final TextView[] liveCaptionRef={null};
-
-        PhoneDropServer.Listener panelListener=new PhoneDropServer.Listener() {
-            @Override public void onPhoneConnected() {
-                if(destroyed || phoneDrop==null) return;
-                statusPill.setBackground(shapeRadius(0x2410B981,0x5534D399,1,14));
-                dot.setBackground(shapeRadius(0xFF34D399,0,0,5));
-                statusTxt.setTextColor(0xFFA7F3D0);
-                statusTxt.setText("Phone connected · Customize live!");
-            }
-            @Override public void onWallpaperReceived(String fileUri,int sessionCount) {
-                if(destroyed) return;
-                statusPill.setBackground(shapeRadius(0x2810B981,0x6634D399,1,14));
-                dot.setBackground(shapeRadius(0xFF34D399,0,0,5));
-                statusTxt.setTextColor(0xFFD1FAE5);
-                statusTxt.setText(sessionCount==1?"Live on TV · 1 wallpaper received":"Live on TV · "+sessionCount+" wallpapers received");
-                if(thumbRef[0]!=null) images.show(thumbRef[0],fileUri,px(220),px(124));
-                if(liveCaptionRef[0]!=null) {
-                    int total=PhoneDropServer.listSavedFiles(MainActivity.this,store).size();
-                    liveCaptionRef[0].setText("Applied live!\n"+total+" saved in TV gallery");
+        final android.animation.ObjectAnimator[] pulseRef = new android.animation.ObjectAnimator[1];
+        final View statusDot = new View(this) {
+            @Override
+            protected void onDetachedFromWindow() {
+                if (pulseRef[0] != null) {
+                    pulseRef[0].cancel();
+                    pulseRef[0] = null;
                 }
-            }
-            @Override public void onWallpaperSelected(String fileUri) {
-                if(destroyed) return;
-                if(thumbRef[0]!=null) images.show(thumbRef[0],fileUri,px(220),px(124));
-                if(liveCaptionRef[0]!=null) liveCaptionRef[0].setText("Switched from phone!");
-            }
-            @Override public void onWallpaperDeleted(String fileUri) {
-                if(destroyed) return;
-                int total=PhoneDropServer.listSavedFiles(MainActivity.this,store).size();
-                if(liveCaptionRef[0]!=null) liveCaptionRef[0].setText(total+" saved in TV gallery");
-            }
-            @Override public void onSlideshowChanged(int minutes) {
-                if(destroyed) return;
-                if(liveCaptionRef[0]!=null) {
-                    liveCaptionRef[0].setText(minutes<=0?"Slideshow: Off":"Slideshow: Every "+slideshowIntervalLabel(minutes));
-                }
+                super.onDetachedFromWindow();
             }
         };
+        statusDot.setBackground(shapeRadius(accent(), 0, 0, 5));
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(px(9), px(9));
+        dotLp.rightMargin = px(10);
+        statusPill.addView(statusDot, dotLp);
 
-        // Crisp high-contrast QR stage
-        FrameLayout qrStage=new FrameLayout(this);
-        qrStage.setBackground(glassPanelDrawable(qrStage,20f,false));
-        qrStage.setPadding(px(16),px(16),px(16),px(16));
-        FrameLayout whiteCard=new FrameLayout(this);
-        whiteCard.setBackground(shapeRadius(0xFFFFFFFF,0,0,16));
-        whiteCard.setPadding(px(10),px(10),px(10),px(10));
-        ImageView qrImg=new ImageView(this);
+        final TextView statusTitle = text("Ready to pair", 15, 0xFFF8FAFC);
+        statusTitle.setTypeface(medium);
+        statusPill.addView(statusTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final TextView statusBadge = text("Same Wi-Fi", 13, 0xA8CBD5E1);
+        statusBadge.setTypeface(medium);
+        statusPill.addView(statusBadge, new LinearLayout.LayoutParams(-2, -2));
+        box.addView(statusPill, new LinearLayout.LayoutParams(-1, -2));
+
+        // 2. Hero Elevated Apple QR Pairing Card
+        LinearLayout qrCard = new LinearLayout(this);
+        qrCard.setOrientation(LinearLayout.VERTICAL);
+        qrCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        qrCard.setPadding(px(18), px(20), px(18), px(18));
+        qrCard.setBackground(shapeRadius(0x66080C15, 0x28FFFFFF, 1, 22));
+
+        FrameLayout whitePlate = new FrameLayout(this);
+        whitePlate.setBackground(shapeRadius(0xFFFFFFFF, 0, 0, 18));
+        whitePlate.setPadding(px(11), px(11), px(11), px(11));
+        whitePlate.setElevation(px(8));
+
+        final ImageView qrImg = new ImageView(this);
         qrImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        if(phoneDrop!=null && !phoneDrop.getUrl().isEmpty()) qrImg.setImageBitmap(QrCode.encodeBitmap(phoneDrop.getUrl(),px(236),3,0xFF0B101A,0xFFFFFFFF));
-        whiteCard.addView(qrImg,new FrameLayout.LayoutParams(px(236),px(236),Gravity.CENTER));
-        qrStage.addView(whiteCard,new FrameLayout.LayoutParams(-2,-2,Gravity.CENTER));
-        LinearLayout.LayoutParams qp=new LinearLayout.LayoutParams(-1,-2);
-        qp.topMargin=px(14); qp.bottomMargin=px(14);
-        box.addView(qrStage,qp);
+        whitePlate.addView(qrImg, new FrameLayout.LayoutParams(px(196), px(196), Gravity.CENTER));
+        qrCard.addView(whitePlate, new LinearLayout.LayoutParams(-2, -2));
 
-        // Concise instructions + fallback URL
-        TextView steps=text("1. Scan the QR code with your phone camera\n2. Customize scenes, icons, glass, Home apps & send wallpapers live!",17,0xEAFFFFFF);
-        steps.setLineSpacing(px(3),1f);
-        box.addView(steps,new LinearLayout.LayoutParams(-1,-2));
+        final TextView qrHeadline = text("Scan with Phone Camera", 17, 0xFFFFFFFF);
+        qrHeadline.setTypeface(medium);
+        qrHeadline.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams qhlp = new LinearLayout.LayoutParams(-1, -2);
+        qhlp.topMargin = px(14);
+        qrCard.addView(qrHeadline, qhlp);
 
-        TextView urlPill=text(phoneDrop==null?"Waiting for network connection":phoneDrop.getUrl(),14,accent());
-        urlPill.setTypeface(medium);
-        urlPill.setPadding(px(12),px(8),px(12),px(8));
-        urlPill.setBackground(shapeRadius(0x16FFFFFF,0x24FFFFFF,1,10));
-        LinearLayout.LayoutParams up=new LinearLayout.LayoutParams(-1,-2);
-        up.topMargin=px(10);
-        box.addView(urlPill,up);
+        final TextView qrSub = text("No app or login required", 13.5f, 0xA8CBD5E1);
+        qrSub.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams qslp = new LinearLayout.LayoutParams(-1, -2);
+        qslp.topMargin = px(3);
+        qrCard.addView(qrSub, qslp);
 
-        // Live thumbnail strip
-        LinearLayout liveRow=new LinearLayout(this);
-        liveRow.setOrientation(LinearLayout.HORIZONTAL);
-        liveRow.setGravity(Gravity.CENTER_VERTICAL);
-        liveRow.setPadding(px(10),px(10),px(12),px(10));
-        liveRow.setBackground(shapeRadius(0x14FFFFFF,0x22FFFFFF,1,14));
-        ImageView thumb=new ImageView(this);
+        LinearLayout.LayoutParams qrCardLp = new LinearLayout.LayoutParams(-1, -2);
+        qrCardLp.topMargin = px(12);
+        box.addView(qrCard, qrCardLp);
+
+        // 3. Clean Horizontal 3-Step Visual Progression (Scan › Style › Live)
+        LinearLayout stepCard = new LinearLayout(this);
+        stepCard.setOrientation(LinearLayout.HORIZONTAL);
+        stepCard.setGravity(Gravity.CENTER_VERTICAL);
+        stepCard.setPadding(px(10), px(11), px(10), px(11));
+        stepCard.setBackground(shapeRadius(0x52090D16, 0x1EFFFFFF, 1, 16));
+
+        final TextView[] stepBadges = new TextView[3];
+        final TextView[] stepLabels = new TextView[3];
+        String[] stepTitles = {"Scan", "Style", "Live"};
+        for (int i = 0; i < 3; i++) {
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            col.setGravity(Gravity.CENTER_HORIZONTAL);
+
+            TextView badge = text(String.valueOf(i + 1), 12.5f, 0xFFFFFFFF);
+            badge.setTypeface(medium);
+            badge.setGravity(Gravity.CENTER);
+            badge.setBackground(shapeRadius(i == 0 ? ((accent() & 0x00FFFFFF) | 0x44000000) : 0x1AFFFFFF,
+                    i == 0 ? ((accent() & 0x00FFFFFF) | 0x99000000) : 0x24FFFFFF, 1, 12));
+            stepBadges[i] = badge;
+            col.addView(badge, new LinearLayout.LayoutParams(px(24), px(24)));
+
+            TextView lbl = text(stepTitles[i], 12.5f, i == 0 ? 0xF5FFFFFF : 0xA0CBD5E1);
+            lbl.setTypeface(medium);
+            lbl.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams llp = new LinearLayout.LayoutParams(-2, -2);
+            llp.topMargin = px(5);
+            stepLabels[i] = lbl;
+            col.addView(lbl, llp);
+
+            stepCard.addView(col, new LinearLayout.LayoutParams(0, -2, 1f));
+            if (i < 2) {
+                TextView arrow = text("›", 16, 0x48FFFFFF);
+                arrow.setTypeface(medium);
+                arrow.setGravity(Gravity.CENTER);
+                stepCard.addView(arrow, new LinearLayout.LayoutParams(-2, -2));
+            }
+        }
+        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(-1, -2);
+        scLp.topMargin = px(12);
+        box.addView(stepCard, scLp);
+
+        // 4. Dedicated High-Contrast Apple Primary Action Button (Open / Refresh QR)
+        final LinearLayout primaryAction = new LinearLayout(this);
+        primaryAction.setId(View.generateViewId());
+        primaryAction.setOrientation(LinearLayout.HORIZONTAL);
+        primaryAction.setGravity(Gravity.CENTER);
+        primaryAction.setFocusable(true);
+        primaryAction.setFocusableInTouchMode(true);
+        primaryAction.setClickable(true);
+        primaryAction.setSoundEffectsEnabled(!muteSystem());
+        primaryAction.setPadding(px(16), px(12), px(16), px(12));
+
+        final View qrActionIcon = new View(this) {
+            private final android.graphics.Paint ip = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override
+            protected void onDraw(android.graphics.Canvas c) {
+                int w = getWidth(), h = getHeight();
+                if (w <= 0 || h <= 0) return;
+                boolean foc = primaryAction.isFocused();
+                ip.setColor(foc ? 0xFF0A0E17 : 0xF5FFFFFF);
+                ip.setStyle(android.graphics.Paint.Style.STROKE);
+                float sw = Math.max(1.8f, w * 0.11f);
+                ip.setStrokeWidth(sw);
+                ip.setStrokeCap(android.graphics.Paint.Cap.ROUND);
+                ip.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                float m = sw;
+                float q = w * 0.34f;
+                c.drawRoundRect(new android.graphics.RectF(m, m, m + q, m + q), sw * 0.6f, sw * 0.6f, ip);
+                c.drawRoundRect(new android.graphics.RectF(w - m - q, m, w - m, m + q), sw * 0.6f, sw * 0.6f, ip);
+                c.drawRoundRect(new android.graphics.RectF(m, h - m - q, m + q, h - m), sw * 0.6f, sw * 0.6f, ip);
+                ip.setStyle(android.graphics.Paint.Style.FILL);
+                float dot = sw * 1.15f;
+                c.drawCircle(w - m - q * 0.72f, h - m - q * 0.72f, dot, ip);
+                c.drawCircle(w - m - dot, h - m - dot, dot, ip);
+                c.drawCircle(w - m - q * 0.72f, h - m - dot, dot * 0.85f, ip);
+            }
+        };
+        LinearLayout.LayoutParams qaiLp = new LinearLayout.LayoutParams(px(18), px(18));
+        qaiLp.rightMargin = px(10);
+        primaryAction.addView(qrActionIcon, qaiLp);
+
+        final TextView primaryActionLabel = text("Refresh QR Studio", 16, 0xFF0A0E17);
+        primaryActionLabel.setTypeface(medium);
+        primaryAction.addView(primaryActionLabel, new LinearLayout.LayoutParams(-2, -2));
+
+        final Runnable stylePrimaryBtn = () -> {
+            boolean foc = primaryAction.isFocused();
+            if (foc) {
+                primaryAction.setBackground(shapeRadius(0xFFFFFFFF, (accent() & 0x00FFFFFF) | 0xCC000000, 2, 16));
+                primaryActionLabel.setTextColor(0xFF0A0E17);
+            } else {
+                primaryAction.setBackground(shapeRadius((accent() & 0x00FFFFFF) | 0x36000000, (accent() & 0x00FFFFFF) | 0x80000000, 1, 16));
+                primaryActionLabel.setTextColor(0xFFF8FAFC);
+            }
+            qrActionIcon.invalidate();
+        };
+        primaryAction.setOnFocusChangeListener((v, has) -> {
+            stylePrimaryBtn.run();
+            primaryAction.animate().scaleX(has && !instantFocus() ? 1.02f : 1f).scaleY(has && !instantFocus() ? 1.02f : 1f).setDuration(focusDuration(130)).start();
+        });
+        stylePrimaryBtn.run();
+
+        LinearLayout.LayoutParams paLp = new LinearLayout.LayoutParams(-1, px(48));
+        paLp.topMargin = px(14);
+        box.addView(primaryAction, paLp);
+
+        // 5. Grouped Apple Settings Card: Progressive Disclosure + Compact Phone Gallery Row
+        LinearLayout groupCard = new LinearLayout(this);
+        groupCard.setOrientation(LinearLayout.VERTICAL);
+        groupCard.setClipChildren(false);
+        groupCard.setClipToPadding(false);
+        groupCard.setBackground(shapeRadius(0x56090D16, 0x20FFFFFF, 1, 18));
+
+        // 5A. Progressive Disclosure Row (hides raw URL behind clean Apple accordion)
+        final LinearLayout detailsRow = new LinearLayout(this);
+        detailsRow.setId(View.generateViewId());
+        detailsRow.setOrientation(LinearLayout.HORIZONTAL);
+        detailsRow.setGravity(Gravity.CENTER_VERTICAL);
+        detailsRow.setFocusable(true);
+        detailsRow.setFocusableInTouchMode(true);
+        detailsRow.setClickable(true);
+        detailsRow.setSoundEffectsEnabled(!muteSystem());
+        detailsRow.setPadding(px(14), px(12), px(14), px(12));
+
+        TextView detailsTitle = text("Connection Details", 15, 0xF2F8FAFC);
+        detailsTitle.setTypeface(medium);
+        detailsRow.addView(detailsTitle, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        final TextView detailsToggle = text("Show ⌄", 13.5f, accent());
+        detailsToggle.setTypeface(medium);
+        detailsRow.addView(detailsToggle, new LinearLayout.LayoutParams(-2, -2));
+
+        detailsRow.setOnFocusChangeListener((v, has) -> {
+            detailsRow.setBackground(has ? shapeRadius(0x28FFFFFF, (accent() & 0x00FFFFFF) | 0x99000000, 1, 14) : null);
+            detailsTitle.setTextColor(has ? 0xFFFFFFFF : 0xF2F8FAFC);
+        });
+        groupCard.addView(detailsRow, new LinearLayout.LayoutParams(-1, -2));
+
+        // Collapsible drawer revealed ONLY when user opens Connection Details
+        final LinearLayout detailsDrawer = new LinearLayout(this);
+        detailsDrawer.setOrientation(LinearLayout.VERTICAL);
+        detailsDrawer.setPadding(px(14), px(4), px(14), px(12));
+        detailsDrawer.setVisibility(View.GONE);
+
+        final TextView hostRow = text("Local studio · Connecting…", 13.5f, 0xD8E2E8F0);
+        hostRow.setTypeface(medium);
+        detailsDrawer.addView(hostRow, new LinearLayout.LayoutParams(-1, -2));
+
+        final TextView mdnsRow = text("Bonjour · luma-tv.local", 13, accent());
+        mdnsRow.setTypeface(medium);
+        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(-1, -2);
+        mrLp.topMargin = px(3);
+        detailsDrawer.addView(mdnsRow, mrLp);
+
+        final TextView securityNote = text("Auto-reconnect · Multi-TV smart link", 12, 0x8CCBD5E1);
+        LinearLayout.LayoutParams snLp = new LinearLayout.LayoutParams(-1, -2);
+        snLp.topMargin = px(3);
+        detailsDrawer.addView(securityNote, snLp);
+
+        final TextView manualUrlView = text("", 11.5f, 0xA894A3B8);
+        manualUrlView.setTypeface(android.graphics.Typeface.MONOSPACE);
+        manualUrlView.setPadding(px(10), px(7), px(10), px(7));
+        manualUrlView.setBackground(shapeRadius(0x36000000, 0x1AFFFFFF, 1, 10));
+        LinearLayout.LayoutParams muLp = new LinearLayout.LayoutParams(-1, -2);
+        muLp.topMargin = px(8);
+        detailsDrawer.addView(manualUrlView, muLp);
+        groupCard.addView(detailsDrawer, new LinearLayout.LayoutParams(-1, -2));
+
+        detailsRow.setOnClickListener(v -> {
+            detailsExpanded[0] = !detailsExpanded[0];
+            detailsDrawer.setVisibility(detailsExpanded[0] ? View.VISIBLE : View.GONE);
+            detailsToggle.setText(detailsExpanded[0] ? "Hide ⌃" : "Show ⌄");
+            if (sfx != null) sfx.playDetent(0.76f, detailsExpanded[0] ? 78 : 30);
+        });
+
+        View cardDiv = new View(this);
+        cardDiv.setBackgroundColor(0x18FFFFFF);
+        LinearLayout.LayoutParams cdLp = new LinearLayout.LayoutParams(-1, Math.max(1, px(1)));
+        cdLp.leftMargin = px(14);
+        cdLp.rightMargin = px(14);
+        groupCard.addView(cardDiv, cdLp);
+
+        // 5B. Compact Phone Gallery Row (with tiny rounded live thumbnail)
+        final LinearLayout galleryRow = new LinearLayout(this);
+        galleryRow.setId(View.generateViewId());
+        galleryRow.setOrientation(LinearLayout.HORIZONTAL);
+        galleryRow.setGravity(Gravity.CENTER_VERTICAL);
+        galleryRow.setFocusable(true);
+        galleryRow.setFocusableInTouchMode(true);
+        galleryRow.setClickable(true);
+        galleryRow.setSoundEffectsEnabled(!muteSystem());
+        galleryRow.setPadding(px(14), px(10), px(14), px(10));
+
+        final ImageView thumb = new ImageView(this);
         thumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
         thumb.setClipToOutline(true);
         thumb.setOutlineProvider(new android.view.ViewOutlineProvider() {
-            @Override public void getOutline(View v,android.graphics.Outline o) { o.setRoundRect(0,0,v.getWidth(),v.getHeight(),px(9)); }
+            @Override public void getOutline(View v, android.graphics.Outline o) { o.setRoundRect(0, 0, v.getWidth(), v.getHeight(), px(6)); }
         });
-        thumb.setBackground(shapeRadius(0xFF141C2B,0x28FFFFFF,1,9));
-        String curImg=store.value("background_image","");
-        if(!curImg.isEmpty()) images.show(thumb,curImg,px(160),px(90));
-        thumbRef[0]=thumb;
-        LinearLayout.LayoutParams tp=new LinearLayout.LayoutParams(px(116),px(66));
-        tp.rightMargin=px(12);
-        liveRow.addView(thumb,tp);
+        thumb.setBackground(shapeRadius(0xFF141C2B, 0x26FFFFFF, 1, 6));
+        String curImg = store.value("background_image", "");
+        if (!curImg.isEmpty()) images.show(thumb, curImg, px(96), px(54));
+        LinearLayout.LayoutParams thLp = new LinearLayout.LayoutParams(px(44), px(26));
+        thLp.rightMargin = px(11);
+        galleryRow.addView(thumb, thLp);
 
-        int existingCount=PhoneDropServer.listSavedFiles(this,store).size();
-        TextView liveCap=text(existingCount>0
-                ?"Watch behind this blade as photos apply live ("+existingCount+" saved)"
-                :"Uploads stay available while Luma Home is active",15,muted());
-        liveCap.setLineSpacing(px(2),1f);
-        liveCaptionRef[0]=liveCap;
-        liveRow.addView(liveCap,new LinearLayout.LayoutParams(0,-2,1f));
+        LinearLayout galCol = new LinearLayout(this);
+        galCol.setOrientation(LinearLayout.VERTICAL);
+        TextView galTitle = text("Phone Gallery", 15, 0xF2F8FAFC);
+        galTitle.setTypeface(medium);
+        galCol.addView(galTitle, new LinearLayout.LayoutParams(-1, -2));
 
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
-        lp.topMargin=px(12);
-        box.addView(liveRow,lp);
+        int existingCount = PhoneDropServer.listSavedFiles(this, store).size();
+        final TextView galSub = text(existingCount == 0 ? "No photos saved yet"
+                : (existingCount == 1 ? "1 wallpaper saved" : existingCount + " wallpapers saved"), 12.5f, 0x94CBD5E1);
+        LinearLayout.LayoutParams gsLp = new LinearLayout.LayoutParams(-1, -2);
+        gsLp.topMargin = px(1);
+        galCol.addView(galSub, gsLp);
+        galleryRow.addView(galCol, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        showBladePanel("Customize from Phone",box,"Done",this::closeBlade,()->{
-            if(back!=null) back.run();
-        },null);
-        phoneDropPanelListener=panelListener;
-        phoneDropAddressUi=()->{
-            String url=phoneDrop==null?"":phoneDrop.getUrl();
-            if(url.isEmpty()){
-                qrImg.setImageDrawable(null);urlPill.setText("Waiting for network connection");
-                statusTxt.setText("Connect the TV to your home network");
-            }else{
-                qrImg.setImageBitmap(QrCode.encodeBitmap(url,px(236),3,0xFF0B101A,0xFFFFFFFF));
-                urlPill.setText(url);statusTxt.setText("Ready for phone customization & wallpapers");
+        TextView galChev = text("›", 18, 0x66FFFFFF);
+        galChev.setTypeface(medium);
+        galleryRow.addView(galChev, new LinearLayout.LayoutParams(-2, -2));
+
+        galleryRow.setOnFocusChangeListener((v, has) -> {
+            galleryRow.setBackground(has ? shapeRadius(0x28FFFFFF, (accent() & 0x00FFFFFF) | 0x99000000, 1, 14) : null);
+            galTitle.setTextColor(has ? 0xFFFFFFFF : 0xF2F8FAFC);
+            galChev.setTextColor(has ? 0xF2FFFFFF : 0x66FFFFFF);
+        });
+        galleryRow.setOnClickListener(v -> {
+            if (sfx != null) sfx.playSelectAtPan(0.76f);
+            int saved = PhoneDropServer.listSavedFiles(MainActivity.this, store).size();
+            if (saved > 0) {
+                wallpaperGalleryMenu(() -> phoneDropPanel(back));
+            } else {
+                toast("Scan the QR code to send wallpapers from your phone");
+            }
+        });
+        groupCard.addView(galleryRow, new LinearLayout.LayoutParams(-1, -2));
+
+        LinearLayout.LayoutParams gcLp = new LinearLayout.LayoutParams(-1, -2);
+        gcLp.topMargin = px(12);
+        box.addView(groupCard, gcLp);
+
+        scrollView.addView(box, new ScrollView.LayoutParams(-1, -2));
+        container.addView(scrollView, new LinearLayout.LayoutParams(-1, 0, 1f));
+
+        // Clean Apple-style Footer Done Button
+        LinearLayout footer = new LinearLayout(this);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setClipChildren(false);
+        footer.setClipToPadding(false);
+        footer.setPadding(px(4), px(12), px(4), px(4));
+        Button doneBtn = button("Done", this::closeBlade);
+        LinearLayout.LayoutParams doneLp = new LinearLayout.LayoutParams(0, px(46), 1f);
+        doneLp.setMargins(px(4), px(2), px(4), px(2));
+        footer.addView(doneBtn, doneLp);
+        container.addView(footer, new LinearLayout.LayoutParams(-1, -2));
+
+        // Deterministic D-pad navigation
+        primaryAction.setNextFocusDownId(detailsRow.getId());
+        detailsRow.setNextFocusUpId(primaryAction.getId());
+        detailsRow.setNextFocusDownId(galleryRow.getId());
+        galleryRow.setNextFocusUpId(detailsRow.getId());
+        galleryRow.setNextFocusDownId(doneBtn.getId());
+        doneBtn.setNextFocusUpId(galleryRow.getId());
+
+        final Runnable updateStepVisuals = () -> {
+            int acc = accent();
+            if (isPaired[0]) {
+                statusPill.setBackground(shapeRadius(0x40064E3B, 0x6634D399, 1, 22));
+                statusDot.setBackground(shapeRadius(0xFF34D399, 0, 0, 5));
+                if (pulseRef[0] != null) { pulseRef[0].cancel(); pulseRef[0] = null; }
+                statusDot.setAlpha(1f);
+                statusTitle.setTextColor(0xFFD1FAE5);
+                statusTitle.setText("Phone connected");
+                statusBadge.setText("Live");
+                statusBadge.setTextColor(0xFF6EE7B7);
+                stepBadges[0].setText("✓");
+                stepBadges[0].setBackground(shapeRadius(0x4410B981, 0x9934D399, 1, 12));
+                stepLabels[0].setTextColor(0xFFA7F3D0);
+                stepBadges[1].setBackground(shapeRadius((acc & 0x00FFFFFF) | 0x48000000, (acc & 0x00FFFFFF) | 0xAA000000, 1, 12));
+                stepLabels[1].setTextColor(0xFFFFFFFF);
+                stepBadges[2].setBackground(shapeRadius((acc & 0x00FFFFFF) | 0x48000000, (acc & 0x00FFFFFF) | 0xAA000000, 1, 12));
+                stepLabels[2].setTextColor(0xFFFFFFFF);
+            } else {
+                String url = phoneDrop == null ? "" : phoneDrop.getUrl();
+                if (url.isEmpty()) {
+                    statusPill.setBackground(shapeRadius(0x483B1F06, 0x66FBBF24, 1, 22));
+                    statusDot.setBackground(shapeRadius(0xFFFBBF24, 0, 0, 5));
+                    if (pulseRef[0] != null) { pulseRef[0].cancel(); pulseRef[0] = null; }
+                    statusDot.setAlpha(1f);
+                    statusTitle.setTextColor(0xFFFDE68A);
+                    statusTitle.setText("No Wi-Fi detected");
+                    statusBadge.setText("Offline");
+                    statusBadge.setTextColor(0xFFFCD34D);
+                } else {
+                    statusPill.setBackground(shapeRadius(0x52090D16, 0x26FFFFFF, 1, 22));
+                    statusDot.setBackground(shapeRadius(acc, 0, 0, 5));
+                    statusTitle.setTextColor(0xFFF8FAFC);
+                    statusTitle.setText("Ready to pair");
+                    statusBadge.setText("Same Wi-Fi");
+                    statusBadge.setTextColor(0xA8CBD5E1);
+                    if (pulseRef[0] == null) {
+                        android.animation.ObjectAnimator pulse = android.animation.ObjectAnimator.ofFloat(statusDot, "alpha", 1f, 0.32f, 1f);
+                        pulse.setDuration(1800);
+                        pulse.setRepeatCount(android.animation.ValueAnimator.INFINITE);
+                        pulse.start();
+                        pulseRef[0] = pulse;
+                    }
+                }
             }
         };
-        phoneDropAddressUi.run();
+
+        PhoneDropServer.Listener panelListener = new PhoneDropServer.Listener() {
+            @Override public void onPhoneConnected() {
+                if (destroyed || phoneDrop == null) return;
+                isPaired[0] = true;
+                updateStepVisuals.run();
+                qrHeadline.setText("Studio Connected");
+                qrSub.setText("Changes sync to your TV in real time");
+            }
+            @Override public void onWallpaperReceived(String fileUri, int sessionCount) {
+                if (destroyed) return;
+                isPaired[0] = true;
+                updateStepVisuals.run();
+                qrHeadline.setText("Applied Live on TV");
+                int total = PhoneDropServer.listSavedFiles(MainActivity.this, store).size();
+                qrSub.setText(sessionCount == 1 ? "1 photo received" : sessionCount + " photos received");
+                images.show(thumb, fileUri, px(96), px(54));
+                galSub.setText(total == 1 ? "1 wallpaper saved" : total + " wallpapers saved");
+                stepBadges[2].setText("✓");
+                stepBadges[2].setBackground(shapeRadius(0x4410B981, 0x9934D399, 1, 12));
+                stepLabels[2].setTextColor(0xFFA7F3D0);
+            }
+            @Override public void onWallpaperSelected(String fileUri) {
+                if (destroyed) return;
+                images.show(thumb, fileUri, px(96), px(54));
+                qrHeadline.setText("Wallpaper Switched");
+                qrSub.setText("Updated live from your phone");
+            }
+            @Override public void onWallpaperDeleted(String fileUri) {
+                if (destroyed) return;
+                int total = PhoneDropServer.listSavedFiles(MainActivity.this, store).size();
+                galSub.setText(total == 0 ? "No photos saved yet" : (total == 1 ? "1 wallpaper saved" : total + " wallpapers saved"));
+            }
+            @Override public void onSlideshowChanged(int minutes) {
+                if (destroyed) return;
+                qrSub.setText(minutes <= 0 ? "Slideshow off" : "Slideshow · Every " + slideshowIntervalLabel(minutes));
+            }
+        };
+
+        Runnable refreshQrUi = () -> {
+            String url = phoneDrop == null ? "" : phoneDrop.getUrl();
+            String dispAddr = phoneDrop == null ? "" : phoneDrop.getDisplayAddress();
+            String mdnsAddr = phoneDrop == null ? "" : phoneDrop.getMdnsDisplayAddress();
+            if (url.isEmpty()) {
+                qrImg.setImageDrawable(null);
+                qrHeadline.setText("Connect TV to Wi-Fi");
+                qrSub.setText("Your phone and TV share a local connection");
+                primaryActionLabel.setText("Retry Wi-Fi Connection");
+                hostRow.setText("Local studio · Waiting for network");
+                mdnsRow.setVisibility(View.GONE);
+                manualUrlView.setText("No active local network address");
+            } else {
+                qrImg.setImageBitmap(QrCode.encodeBitmap(url, px(196), 2, 0xFF0B101A, 0xFFFFFFFF));
+                if (isPaired[0]) {
+                    qrHeadline.setText("Studio Connected");
+                    qrSub.setText("Changes sync to your TV in real time");
+                } else {
+                    qrHeadline.setText("Scan with Phone Camera");
+                    qrSub.setText("No app or login required");
+                }
+                primaryActionLabel.setText("Refresh QR Studio");
+                hostRow.setText("Local studio · " + dispAddr);
+                mdnsRow.setVisibility(mdnsAddr.isEmpty() ? View.GONE : View.VISIBLE);
+                mdnsRow.setText("Bonjour · " + mdnsAddr);
+                manualUrlView.setText(url);
+            }
+            updateStepVisuals.run();
+        };
+
+        primaryAction.setOnClickListener(v -> {
+            if (sfx != null) sfx.playSelectAtPan(0.76f);
+            ensurePhoneDrop();
+            if (phoneDrop != null) phoneDrop.refreshAddress();
+            refreshQrUi.run();
+            toast(phoneDrop != null && !phoneDrop.getUrl().isEmpty()
+                    ? "QR Studio refreshed on local Wi-Fi"
+                    : "Waiting for Wi-Fi connection");
+        });
+
+        presentBladeView("Customize from Phone", container, back, primaryAction, true);
+        phoneDropPanelListener = panelListener;
+        phoneDropAddressUi = refreshQrUi;
+        refreshQrUi.run();
     }
     private void treatmentStyleChoice(Runnable back) {
         String[] keys={"none","dim","blur","vignette","scrim","studio"};
@@ -11662,16 +12486,25 @@ public final class MainActivity extends Activity {
         final int[] prevSoundSel={-1};
         list.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> p,View v,int pos,long id) {
-                if(prevSoundSel[0]>=0 && pos!=prevSoundSel[0] && sfx!=null
+                if(prevSoundSel[0]>=0 && pos!=prevSoundSel[0]
                         && android.os.SystemClock.uptimeMillis()-lastUserNavMs<280L) {
-                    if("Sound profile".equals(title) && soundProfileRowIds!=null
-                            && pos>=0 && pos<soundProfileRowIds.size()) {
-                        String hoveredPack = soundProfileRowIds.get(pos);
-                        if(hoveredPack!=null && !UiSoundEngine.PACK_NONE.equals(hoveredPack)) {
-                            sfx.preview(hoveredPack, UiSoundEngine.roleFocus(), -1);
+                    if(("Home motion style".equals(title) || "All Apps motion style".equals(title))
+                            && motionStyleRowIds!=null && pos>=0 && pos<motionStyleRowIds.size()) {
+                        String hoveredMotion=motionStyleRowIds.get(pos);
+                        if(hoveredMotion!=null) {
+                            startMotionPreviewLoop("All Apps motion style".equals(title),hoveredMotion);
                         }
-                    } else {
-                        sfx.playFocus(v!=null?v:list,screenWidth,pos>prevSoundSel[0]?1:-1);
+                    }
+                    if(sfx!=null) {
+                        if("Sound profile".equals(title) && soundProfileRowIds!=null
+                                && pos>=0 && pos<soundProfileRowIds.size()) {
+                            String hoveredPack = soundProfileRowIds.get(pos);
+                            if(hoveredPack!=null && !UiSoundEngine.PACK_NONE.equals(hoveredPack)) {
+                                sfx.preview(hoveredPack, UiSoundEngine.roleFocus(), -1);
+                            }
+                        } else {
+                            sfx.playFocus(v!=null?v:list,screenWidth,pos>prevSoundSel[0]?1:-1);
+                        }
                     }
                 }
                 prevSoundSel[0]=pos;
@@ -12287,7 +13120,7 @@ public final class MainActivity extends Activity {
         }
         startSafely(view);
     }
-    private TextView text(String value,int size,int color) {
+    private TextView text(String value,float size,int color) {
         TextView view=new TextView(this);view.setTypeface(regular);view.setText(value);view.setTextColor(color);
         view.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,px(size));return view;
     }
