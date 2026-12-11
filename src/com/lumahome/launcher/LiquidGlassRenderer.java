@@ -480,25 +480,33 @@ final class LiquidGlassRenderer {
                     fg = sampleRgb[1];
                     fb = sampleRgb[2];
                 } else {
-                    // Analytical SDF gradient -> outward normal without 4x numerical finite differences
+                    // Smooth continuous outward normal (eliminates 90-deg crease seams near corners/bevel)
                     float nx, ny;
                     float signX = cx >= 0f ? 1f : -1f;
                     float signY = cy >= 0f ? 1f : -1f;
                     if (qx > 0f && qy > 0f && cornerDist > 1e-4f) {
                         nx = signX * (ax / cornerDist);
                         ny = signY * (ay / cornerDist);
-                    } else if (qx >= qy) {
-                        nx = signX;
-                        ny = 0f;
                     } else {
-                        nx = 0f;
-                        ny = signY;
+                        float blendBand = Math.max(2.5f, bevel * 0.45f);
+                        float wX = smoothstep(-blendBand, blendBand, qx - qy);
+                        float rawNx = signX * wX;
+                        float rawNy = signY * (1f - wX);
+                        float len = (float) Math.sqrt(rawNx * rawNx + rawNy * rawNy);
+                        if (len > 1e-4f) {
+                            nx = rawNx / len;
+                            ny = rawNy / len;
+                        } else {
+                            nx = signX * 0.70710678f;
+                            ny = signY * 0.70710678f;
+                        }
                     }
 
                     // Inverse-power bevel profile
                     float t = clamp01(-d / bevel);
                     if (bevelRingOnly) {
-                        float ringFade = 1f - t * t * (3f - 2f * t);
+                        float oneMinusT = 1f - t;
+                        float ringFade = oneMinusT * oneMinusT;
                         cov *= ringFade;
                         if (cov <= 0.004f) {
                             dstPixels[rowOffset + px] = 0;

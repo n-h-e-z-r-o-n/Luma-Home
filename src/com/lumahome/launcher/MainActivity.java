@@ -216,6 +216,13 @@ public final class MainActivity extends Activity {
     private final DecelerateInterpolator crispDecel=new DecelerateInterpolator(1.6f);
     private final android.view.animation.PathInterpolator silkEase=new android.view.animation.PathInterpolator(0.22f,1f,0.36f,1f);
     private String lastFocus="", moving="", imageTarget="", search="";
+    private List<String> moveOriginalOrder;
+    private List<String> moveWorkingOrder;
+    private HorizontalScrollView homeAppsScroll;
+    private LinearLayout homeAppsRow;
+    private TextView homeMoveHintView;
+    private int homeRowIconSpacing;
+    private long lastMoveRepeatMs=0L;
     private String homePageFocus="", allAppsPageFocus="";
     private int savedHomeScroll, savedAllAppsScroll;
     private boolean restoringPage;
@@ -422,6 +429,12 @@ public final class MainActivity extends Activity {
                 if(bDecor!=null && bDecor.isSoundEffectsEnabled()) bDecor.setSoundEffectsEnabled(false);
             }
         }
+        if(!moving.isEmpty()
+                && (activeBlade==null || !activeBlade.isShowing())
+                && (idleClockDialog==null || !idleClockDialog.isShowing())
+                && handleMoveModeKey(event)) {
+            return true;
+        }
         if(idleClockDialog!=null && idleClockDialog.isShowing()) {
             if(event.getAction()==KeyEvent.ACTION_UP) dismissIdleClock();
             return true;
@@ -611,7 +624,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed() {
         if(heroVideo!=null){if(sfx!=null)sfx.playBack();stopHeroVideo();return;}
         if(!drawer&&header!=null&&header.hasFocus()&&!appViews.isEmpty()){if(sfx!=null)sfx.playBack();heroWantsFocus=false;appViews.get(0).requestFocus();return;}
-        if (!moving.isEmpty()) { if(sfx!=null)sfx.playBack(); moving=""; render(); return; }
+        if (!moving.isEmpty()) { cancelMoveMode(); return; }
         if (drawer) { if(sfx!=null)sfx.playBack(); switchLauncherPage(false); }
     }
     private void sortAppsList(List<AppCatalog.App> list) {
@@ -1019,10 +1032,19 @@ public final class MainActivity extends Activity {
         return uiSurfaceStyleName()+" · "+glassFrostDepth()+"%";
     }
 
+    private static final ThreadLocal<int[][]> BLUR_SCRATCH = new ThreadLocal<>();
+    private final java.util.concurrent.atomic.AtomicLong ambientBackdropGen = new java.util.concurrent.atomic.AtomicLong(0L);
+
     private static void blurBitmapInPlace(android.graphics.Bitmap bmp,int radius) {
         int w=bmp.getWidth(), h=bmp.getHeight();
         if(w<=2||h<=2||radius<1) return;
-        int[] src=new int[w*h], tmp=new int[w*h];
+        int need=w*h;
+        int[][] pair=BLUR_SCRATCH.get();
+        if(pair==null || pair[0].length<need) {
+            pair=new int[][]{new int[need], new int[need]};
+            BLUR_SCRATCH.set(pair);
+        }
+        int[] src=pair[0], tmp=pair[1];
         bmp.getPixels(src,0,w,0,0,w,h);
         int div=radius*2+1;
         for(int pass=0;pass<2;pass++) {
@@ -1108,89 +1130,148 @@ public final class MainActivity extends Activity {
 
     private void updateFrostedFromDrawable(Drawable bg,int dimAlpha,String key) {
         if(bg==null || (key.equals(frostedBackdropKey) && frostedShader!=null)) return;
+        final boolean isAppGlow="app_glow".equals(store.value("background","app_glow"));
+        final boolean isPhoto="photo".equals(store.value("background","app_glow"));
+        final int pColor = ambientColor != 0 ? ambientColor : 0xFF1E3A5F;
+        final int sColor = currentAuraSecondary != 0 ? currentAuraSecondary : 0xFF2563EB;
+        final float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
+        final long gen = ambientBackdropGen.incrementAndGet();
+        final int bw=240, bh=135, lw=960, lh=540;
+        if(isAppGlow) {
+            paletteWorker.execute(() -> {
+                if(destroyed || gen != ambientBackdropGen.get()) return;
+                try {
+                    android.graphics.Bitmap newFrosted=android.graphics.Bitmap.createBitmap(bw,bh,android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Bitmap newLiquid=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Bitmap newRawDock=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+                    android.graphics.Canvas cv=new android.graphics.Canvas(newFrosted);
+                    android.graphics.Canvas lcv=new android.graphics.Canvas(newLiquid);
+                    android.graphics.Canvas rcv=new android.graphics.Canvas(newRawDock);
+                    drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
+                    drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
+                    drawAmbientGlowToCanvas(rcv, lw, lh, pColor, sColor, fx);
+                    if(dimAlpha>0) {
+                        cv.drawColor(Color.argb(dimAlpha,0,0,0));
+                        lcv.drawColor(Color.argb(dimAlpha,0,0,0));
+                    }
+                    blurBitmapInPlace(newFrosted,6);
+                    if(destroyed || gen != ambientBackdropGen.get()) return;
+                    handler.post(() -> {
+                        if(destroyed || gen != ambientBackdropGen.get()) return;
+                        frostedBackdrop=newFrosted;
+                        liquidBackdrop=newLiquid;
+                        rawDockBackdrop=newRawDock;
+                        liquidShader=new android.graphics.BitmapShader(newLiquid,
+                                android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                        frostedShader=new android.graphics.BitmapShader(newFrosted,
+                                android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                        frostedBackdropKey=key;
+                        LiquidGlassRenderer.setActiveBackdrop(newLiquid);
+                        rebuildTreatedDockBackdrops(true);
+                        refreshGlassSurfaces();
+                        if(treatmentBlurLayer!=null && !isPhoto) {
+                            treatmentBlurLayer.setImageBitmap(newFrosted);
+                            syncTreatmentLayers();
+                        }
+                    });
+                } catch(Exception|OutOfMemoryError ignored) {}
+            });
+            return;
+        }
         try {
-            int bw=240, bh=135;
-            if(frostedBackdrop==null || frostedBackdrop.getWidth()!=bw || frostedBackdrop.getHeight()!=bh) {
-                frostedBackdrop=android.graphics.Bitmap.createBitmap(bw,bh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            android.graphics.Canvas cv=new android.graphics.Canvas(frostedBackdrop);
-            int lw=960, lh=540;
-            if(liquidBackdrop==null || liquidBackdrop.getWidth()!=lw || liquidBackdrop.getHeight()!=lh) {
-                liquidBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            if(rawDockBackdrop==null || rawDockBackdrop.getWidth()!=lw || rawDockBackdrop.getHeight()!=lh) {
-                rawDockBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            android.graphics.Canvas lcv=new android.graphics.Canvas(liquidBackdrop);
-            android.graphics.Canvas rcv=new android.graphics.Canvas(rawDockBackdrop);
-
-            if("app_glow".equals(store.value("background","app_glow"))) {
-                int pColor = ambientColor != 0 ? ambientColor : 0xFF1E3A5F;
-                int sColor = currentAuraSecondary != 0 ? currentAuraSecondary : 0xFF2563EB;
-                float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
-                drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
-                drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
-                drawAmbientGlowToCanvas(rcv, lw, lh, pColor, sColor, fx);
-            } else {
-                cv.drawColor(0xFF0B101A);
-                android.graphics.Rect saved=new android.graphics.Rect(bg.getBounds());
-                try { bg.setBounds(0,0,bw,bh); bg.draw(cv); } finally { bg.setBounds(saved); }
-                lcv.drawColor(0xFF0B101A);
-                android.graphics.Rect savedL=new android.graphics.Rect(bg.getBounds());
-                try { bg.setBounds(0,0,lw,lh); bg.draw(lcv); } finally { bg.setBounds(savedL); }
-                rcv.drawBitmap(liquidBackdrop,0f,0f,null);
-            }
+            final android.graphics.Bitmap newFrosted=android.graphics.Bitmap.createBitmap(bw,bh,android.graphics.Bitmap.Config.ARGB_8888);
+            final android.graphics.Bitmap newLiquid=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+            final android.graphics.Bitmap newRawDock=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+            android.graphics.Canvas cv=new android.graphics.Canvas(newFrosted);
+            android.graphics.Canvas lcv=new android.graphics.Canvas(newLiquid);
+            android.graphics.Canvas rcv=new android.graphics.Canvas(newRawDock);
+            cv.drawColor(0xFF0B101A);
+            android.graphics.Rect saved=new android.graphics.Rect(bg.getBounds());
+            try { bg.setBounds(0,0,bw,bh); bg.draw(cv); } finally { bg.setBounds(saved); }
+            lcv.drawColor(0xFF0B101A);
+            android.graphics.Rect savedL=new android.graphics.Rect(bg.getBounds());
+            try { bg.setBounds(0,0,lw,lh); bg.draw(lcv); } finally { bg.setBounds(savedL); }
+            rcv.drawBitmap(newLiquid,0f,0f,null);
             if(dimAlpha>0) {
                 cv.drawColor(Color.argb(dimAlpha,0,0,0));
                 lcv.drawColor(Color.argb(dimAlpha,0,0,0));
             }
-            liquidShader=new android.graphics.BitmapShader(liquidBackdrop,
-                    android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
-
-            blurBitmapInPlace(frostedBackdrop,6);
-            frostedShader=new android.graphics.BitmapShader(frostedBackdrop,
-                    android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
-            frostedBackdropKey=key;
-            LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
-            rebuildTreatedDockBackdrops(true);
-            refreshGlassSurfaces();
-            if(treatmentBlurLayer!=null && !"photo".equals(store.value("background","app_glow"))) {
-                treatmentBlurLayer.setImageBitmap(frostedBackdrop);
-                syncTreatmentLayers();
-            }
+            paletteWorker.execute(() -> {
+                if(destroyed || gen != ambientBackdropGen.get()) return;
+                try {
+                    blurBitmapInPlace(newFrosted,6);
+                    if(destroyed || gen != ambientBackdropGen.get()) return;
+                    handler.post(() -> {
+                        if(destroyed || gen != ambientBackdropGen.get()) return;
+                        frostedBackdrop=newFrosted;
+                        liquidBackdrop=newLiquid;
+                        rawDockBackdrop=newRawDock;
+                        liquidShader=new android.graphics.BitmapShader(newLiquid,
+                                android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                        frostedShader=new android.graphics.BitmapShader(newFrosted,
+                                android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                        frostedBackdropKey=key;
+                        LiquidGlassRenderer.setActiveBackdrop(newLiquid);
+                        rebuildTreatedDockBackdrops(true);
+                        refreshGlassSurfaces();
+                        if(treatmentBlurLayer!=null && !isPhoto) {
+                            treatmentBlurLayer.setImageBitmap(newFrosted);
+                            syncTreatmentLayers();
+                        }
+                    });
+                } catch(Exception|OutOfMemoryError ignored) {}
+            });
         } catch(Exception|OutOfMemoryError ignored) {}
     }
 
     private long lastAmbientLiveUpdate = 0L;
     private void refreshAmbientBackdropLive() {
-        if(liquidBackdrop == null || frostedBackdrop == null) return;
-        long now = android.os.SystemClock.uptimeMillis();
-        int bw = frostedBackdrop.getWidth(), bh = frostedBackdrop.getHeight();
-        int lw = liquidBackdrop.getWidth(), lh = liquidBackdrop.getHeight();
-        try {
-            android.graphics.Canvas cv = new android.graphics.Canvas(frostedBackdrop);
-            android.graphics.Canvas lcv = new android.graphics.Canvas(liquidBackdrop);
-            int pColor = ambientColor != 0 ? ambientColor : 0xFF1E3A5F;
-            int sColor = currentAuraSecondary != 0 ? currentAuraSecondary : 0xFF2563EB;
-            float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
-            drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
-            drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
-            if(rawDockBackdrop == null || rawDockBackdrop.getWidth() != lw || rawDockBackdrop.getHeight() != lh) {
-                rawDockBackdrop = android.graphics.Bitmap.createBitmap(lw, lh, android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            drawAmbientGlowToCanvas(new android.graphics.Canvas(rawDockBackdrop), lw, lh, pColor, sColor, fx);
-            int dim = store.flag("contrast") ? Math.max(55, store.number("dimming", 0)) : store.number("dimming", 0);
-            int dimAlpha = Math.round(dim * 2.55f);
-            if(dimAlpha > 0) {
-                cv.drawColor(Color.argb(dimAlpha, 0, 0, 0));
-                lcv.drawColor(Color.argb(dimAlpha, 0, 0, 0));
-            }
-            blurBitmapInPlace(frostedBackdrop, 6);
-            frostedBackdropKey = "app_glow:live=" + now;
-            LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
-            rebuildTreatedDockBackdrops(true);
-            refreshGlassSurfaces();
-        } catch(Exception|OutOfMemoryError ignored) {}
+        if(destroyed) return;
+        final long now = android.os.SystemClock.uptimeMillis();
+        final int bw = frostedBackdrop != null ? frostedBackdrop.getWidth() : 240;
+        final int bh = frostedBackdrop != null ? frostedBackdrop.getHeight() : 135;
+        final int lw = liquidBackdrop != null ? liquidBackdrop.getWidth() : 960;
+        final int lh = liquidBackdrop != null ? liquidBackdrop.getHeight() : 540;
+        final int pColor = ambientColor != 0 ? ambientColor : 0xFF1E3A5F;
+        final int sColor = currentAuraSecondary != 0 ? currentAuraSecondary : 0xFF2563EB;
+        final float fx = currentAuraFocalX > 0f ? currentAuraFocalX : 0.45f;
+        int dim = store.flag("contrast") ? Math.max(55, store.number("dimming", 0)) : store.number("dimming", 0);
+        final int dimAlpha = Math.round(dim * 2.55f);
+        final long gen = ambientBackdropGen.incrementAndGet();
+        paletteWorker.execute(() -> {
+            if(destroyed || gen != ambientBackdropGen.get()) return;
+            try {
+                android.graphics.Bitmap newFrosted = android.graphics.Bitmap.createBitmap(bw, bh, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Bitmap newLiquid = android.graphics.Bitmap.createBitmap(lw, lh, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Bitmap newRawDock = android.graphics.Bitmap.createBitmap(lw, lh, android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas cv = new android.graphics.Canvas(newFrosted);
+                android.graphics.Canvas lcv = new android.graphics.Canvas(newLiquid);
+                android.graphics.Canvas rcv = new android.graphics.Canvas(newRawDock);
+                drawAmbientGlowToCanvas(cv, bw, bh, pColor, sColor, fx);
+                drawAmbientGlowToCanvas(lcv, lw, lh, pColor, sColor, fx);
+                drawAmbientGlowToCanvas(rcv, lw, lh, pColor, sColor, fx);
+                if(dimAlpha > 0) {
+                    cv.drawColor(Color.argb(dimAlpha, 0, 0, 0));
+                    lcv.drawColor(Color.argb(dimAlpha, 0, 0, 0));
+                }
+                blurBitmapInPlace(newFrosted, 6);
+                if(destroyed || gen != ambientBackdropGen.get()) return;
+                handler.post(() -> {
+                    if(destroyed || gen != ambientBackdropGen.get()) return;
+                    frostedBackdrop = newFrosted;
+                    liquidBackdrop = newLiquid;
+                    rawDockBackdrop = newRawDock;
+                    liquidShader = new android.graphics.BitmapShader(newLiquid,
+                            android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP);
+                    frostedShader = new android.graphics.BitmapShader(newFrosted,
+                            android.graphics.Shader.TileMode.CLAMP, android.graphics.Shader.TileMode.CLAMP);
+                    frostedBackdropKey = "app_glow:live=" + now;
+                    LiquidGlassRenderer.setActiveBackdrop(newLiquid);
+                    rebuildTreatedDockBackdrops(true);
+                    refreshGlassSurfaces();
+                });
+            } catch(Exception|OutOfMemoryError ignored) {}
+        });
     }
 
     private int[] targetWallpaperSize() {
@@ -1255,47 +1336,52 @@ public final class MainActivity extends Activity {
     }
 
     private void updateFrostedFromPhoto(android.graphics.Bitmap photo,int dimAlpha,String key) {
-        if(photo==null || (key.equals(frostedBackdropKey) && frostedShader!=null)) return;
-        try {
-            int bw=240, bh=135;
-            if(frostedBackdrop==null || frostedBackdrop.getWidth()!=bw || frostedBackdrop.getHeight()!=bh) {
-                frostedBackdrop=android.graphics.Bitmap.createBitmap(bw,bh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            android.graphics.Canvas cv=new android.graphics.Canvas(frostedBackdrop);
-            cv.drawColor(0xFF0B101A);
-            int pw=Math.max(1,photo.getWidth()), ph=Math.max(1,photo.getHeight());
-            float scale=Math.max((float)bw/pw,(float)bh/ph);
-            float dw=pw*scale, dh=ph*scale;
-            android.graphics.RectF dst=new android.graphics.RectF((bw-dw)/2f,(bh-dh)/2f,(bw+dw)/2f,(bh+dh)/2f);
-            android.graphics.Paint bp=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
-            cv.drawBitmap(photo,null,dst,bp);
-            if(dimAlpha>0) cv.drawColor(Color.argb(dimAlpha,0,0,0));
-            int lw=960, lh=540;
-            if(liquidBackdrop==null || liquidBackdrop.getWidth()!=lw || liquidBackdrop.getHeight()!=lh) {
-                liquidBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            if(rawDockBackdrop==null || rawDockBackdrop.getWidth()!=lw || rawDockBackdrop.getHeight()!=lh) {
-                rawDockBackdrop=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
-            }
-            android.graphics.Canvas lcv=new android.graphics.Canvas(liquidBackdrop);
-            lcv.drawColor(0xFF0B101A);
-            float lscale=Math.max((float)lw/pw,(float)lh/ph);
-            float ldw=pw*lscale, ldh=ph*lscale;
-            android.graphics.RectF ldst=new android.graphics.RectF((lw-ldw)/2f,(lh-ldh)/2f,(lw+ldw)/2f,(lh+ldh)/2f);
-            lcv.drawBitmap(photo,null,ldst,bp);
-            new android.graphics.Canvas(rawDockBackdrop).drawBitmap(liquidBackdrop,0f,0f,null);
-            if(dimAlpha>0) lcv.drawColor(Color.argb(dimAlpha,0,0,0));
-            liquidShader=new android.graphics.BitmapShader(liquidBackdrop,
-                    android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+        if(photo==null || photo.isRecycled() || (key.equals(frostedBackdropKey) && frostedShader!=null)) return;
+        final long gen = ambientBackdropGen.incrementAndGet();
+        final int bw=240, bh=135, lw=960, lh=540;
+        paletteWorker.execute(() -> {
+            if(destroyed || gen != ambientBackdropGen.get() || photo.isRecycled()) return;
+            try {
+                android.graphics.Bitmap newFrosted=android.graphics.Bitmap.createBitmap(bw,bh,android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Bitmap newLiquid=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Bitmap newRawDock=android.graphics.Bitmap.createBitmap(lw,lh,android.graphics.Bitmap.Config.ARGB_8888);
+                android.graphics.Canvas cv=new android.graphics.Canvas(newFrosted);
+                cv.drawColor(0xFF0B101A);
+                int pw=Math.max(1,photo.getWidth()), ph=Math.max(1,photo.getHeight());
+                float scale=Math.max((float)bw/pw,(float)bh/ph);
+                float dw=pw*scale, dh=ph*scale;
+                android.graphics.RectF dst=new android.graphics.RectF((bw-dw)/2f,(bh-dh)/2f,(bw+dw)/2f,(bh+dh)/2f);
+                android.graphics.Paint bp=new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG);
+                cv.drawBitmap(photo,null,dst,bp);
+                if(dimAlpha>0) cv.drawColor(Color.argb(dimAlpha,0,0,0));
 
-            blurBitmapInPlace(frostedBackdrop,6);
-            frostedShader=new android.graphics.BitmapShader(frostedBackdrop,
-                    android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
-            frostedBackdropKey=key;
-            LiquidGlassRenderer.setActiveBackdrop(liquidBackdrop);
-            rebuildTreatedDockBackdrops(true);
-            refreshGlassSurfaces();
-        } catch(Exception|OutOfMemoryError ignored) {}
+                android.graphics.Canvas lcv=new android.graphics.Canvas(newLiquid);
+                lcv.drawColor(0xFF0B101A);
+                float lscale=Math.max((float)lw/pw,(float)lh/ph);
+                float ldw=pw*lscale, ldh=ph*lscale;
+                android.graphics.RectF ldst=new android.graphics.RectF((lw-ldw)/2f,(lh-ldh)/2f,(lw+ldw)/2f,(lh+ldh)/2f);
+                lcv.drawBitmap(photo,null,ldst,bp);
+                new android.graphics.Canvas(newRawDock).drawBitmap(newLiquid,0f,0f,null);
+                if(dimAlpha>0) lcv.drawColor(Color.argb(dimAlpha,0,0,0));
+
+                blurBitmapInPlace(newFrosted,6);
+                if(destroyed || gen != ambientBackdropGen.get()) return;
+                handler.post(() -> {
+                    if(destroyed || gen != ambientBackdropGen.get()) return;
+                    frostedBackdrop=newFrosted;
+                    liquidBackdrop=newLiquid;
+                    rawDockBackdrop=newRawDock;
+                    liquidShader=new android.graphics.BitmapShader(newLiquid,
+                            android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                    frostedShader=new android.graphics.BitmapShader(newFrosted,
+                            android.graphics.Shader.TileMode.CLAMP,android.graphics.Shader.TileMode.CLAMP);
+                    frostedBackdropKey=key;
+                    LiquidGlassRenderer.setActiveBackdrop(newLiquid);
+                    rebuildTreatedDockBackdrops(true);
+                    refreshGlassSurfaces();
+                });
+            } catch(Exception|OutOfMemoryError ignored) {}
+        });
     }
 
     private void rebuildTreatedDockBackdrops(boolean force) {
@@ -1314,10 +1400,11 @@ public final class MainActivity extends Activity {
             return;
         }
         final long gen = ++treatedBackdropGen;
-        // Take safe lightweight copies or snapshots for background compositing
-        final android.graphics.Bitmap sharpSnap = sharpRef != null ? sharpRef.copy(android.graphics.Bitmap.Config.ARGB_8888, false) : null;
-        final android.graphics.Bitmap blurSnap = blurRef != null ? blurRef.copy(android.graphics.Bitmap.Config.ARGB_8888, false) : null;
+        // Immutable snapshots published from background passes — no synchronous 2 MB UI-thread copy needed
+        final android.graphics.Bitmap sharpSnap = (sharpRef != null && !sharpRef.isRecycled()) ? sharpRef : null;
+        final android.graphics.Bitmap blurSnap = (blurRef != null && !blurRef.isRecycled()) ? blurRef : null;
         paletteWorker.execute(() -> {
+            if(destroyed || gen != treatedBackdropGen) return;
             android.graphics.Bitmap outLiquid = null;
             android.graphics.Bitmap outFrosted = null;
             try {
@@ -1380,15 +1467,11 @@ public final class MainActivity extends Activity {
                     LiquidGlassRenderer.invalidateBackdropCache();
                     if(dockBar != null) dockBar.invalidate();
                     if(recentSection != null) recentSection.invalidate();
-                    if(oldL != null && oldL != finalLiquid) oldL.recycle();
-                    if(oldF != null && oldF != finalFrosted) oldF.recycle();
+                    refreshIconGlassSurfaces();
                 });
             } catch(Throwable ignored) {
                 if(outLiquid != null) outLiquid.recycle();
                 if(outFrosted != null) outFrosted.recycle();
-            } finally {
-                if(sharpSnap != null) sharpSnap.recycle();
-                if(blurSnap != null) blurSnap.recycle();
             }
         });
     }
@@ -1431,7 +1514,10 @@ public final class MainActivity extends Activity {
             @Override public void draw(android.graphics.Canvas c) {
                 r.set(getBounds());
                 if(r.width()<=0 || r.height()<=0 || anchor==null || screenWidth<=0 || screenHeight<=0) return;
-                if(!glassRefractionEnabled() || liquidBackdrop==null) return;
+                android.graphics.Bitmap iconSrc=treatedLiquidBackdrop!=null?treatedLiquidBackdrop
+                        :(rawDockBackdrop!=null?rawDockBackdrop:liquidBackdrop);
+                String activeKey=treatedLiquidBackdrop!=null?treatedBackdropKey:frostedBackdropKey;
+                if(!glassRefractionEnabled() || iconSrc==null) return;
                 float rad=iconShapeRadius(r.width(),r.height(),allApps);
                 anchor.getLocationOnScreen(loc);
                 int iw=Math.round(r.width()), ih=Math.round(r.height());
@@ -1440,22 +1526,21 @@ public final class MainActivity extends Activity {
                 int dx = Math.abs(patchState.locX - loc[0]);
                 int dy = Math.abs(patchState.locY - loc[1]);
                 boolean posChanged = !patchState.hasRequested || (dx > 12 || dy > 12);
-                boolean sizeOrStyleChanged = !patchState.hasRequested || !frostedBackdropKey.equals(patchState.key)
+                boolean sizeOrStyleChanged = !patchState.hasRequested || !activeKey.equals(patchState.key)
                         || patchState.w != iw || patchState.h != ih || Math.abs(patchState.rad - rad) > 0.5f
                         || patchState.frost != frost || Math.abs(patchState.sheen - sh) > 0.01f;
                 boolean needRender = sizeOrStyleChanged || (posChanged && !isBladeActive);
                 if(needRender) {
-                    float bevelW=Math.max(px(10f),Math.min(r.width()*0.26f,px(28f)));
-                    float refrH=Math.max(px(18f),Math.min(r.width()*0.38f,px(54f)));
+                    float bevelW=Math.max(px(7f),Math.min(r.width()*0.14f,px(16f)));
+                    float refrH=Math.max(px(10f),Math.min(r.width()*0.18f,px(24f)));
                     int tintCol=themed(0xFF171114,0xFF0E1725);
-                    float tintA=Math.min(0.68f,frost/145f);
-                    float spec=Math.min(0.95f,0.42f*sh);
+                    float spec=Math.min(0.95f,0.44f*sh);
                     patchState.asyncBuf.requestRender(
-                            anchor,liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
+                            anchor,iconSrc,screenWidth,screenHeight,loc[0],loc[1],
                             r.width(),r.height(),rad,bevelW,refrH,
-                            0.16f,1.65f,spec,tintCol,tintA,true);
+                            0.11f,1.55f,spec,tintCol,0f,true);
                     patchState.hasRequested=true;
-                    patchState.key=frostedBackdropKey;
+                    patchState.key=activeKey;
                     patchState.locX=loc[0]; patchState.locY=loc[1]; patchState.w=iw; patchState.h=ih; patchState.rad=rad;
                     patchState.frost=frost; patchState.sheen=sh;
                 }
@@ -2872,11 +2957,123 @@ public final class MainActivity extends Activity {
         },slider);
     }
 
+    private static final class PageSnapshot {
+        FrameLayout contentRoot;
+        View dockBar;
+        Map<String, View> views;
+        List<View> appViews;
+        List<List<View>> appRows;
+        List<View> dockViews;
+        List<View> contentViews;
+        List<List<View>> contentRows;
+        List<View> topPillViews;
+        List<View> iconGlassViews;
+        ScrollView homeScroll, drawerScroll;
+        LinearLayout homePage, drawerPage, homeAppsRow;
+        HorizontalScrollView homeAppsScroll;
+        TextView homeMoveHintView, drawerFocusTitle;
+        View searchBar;
+        FrameLayout header;
+        View homeTopSpacer, focusedFavorite;
+        LinearLayout recentSection;
+        SpringStage homeSpringStage, drawerSpringStage, recentSpringStage;
+        DockSpringLens dockSpringLens;
+        int homeIconsFirstRowHeight, homeRowIconSpacing;
+        long cacheEpoch;
+    }
+    private long pageCacheEpoch = 0L;
+    private PageSnapshot cachedHomePage, cachedDrawerPage;
+
+    private void invalidatePageCache() {
+        pageCacheEpoch++;
+        if (cachedHomePage != null && cachedHomePage.contentRoot != null && cachedHomePage.contentRoot != content
+                && cachedHomePage.contentRoot.getParent() instanceof ViewGroup) {
+            ((ViewGroup) cachedHomePage.contentRoot.getParent()).removeView(cachedHomePage.contentRoot);
+        }
+        if (cachedDrawerPage != null && cachedDrawerPage.contentRoot != null && cachedDrawerPage.contentRoot != content
+                && cachedDrawerPage.contentRoot.getParent() instanceof ViewGroup) {
+            ((ViewGroup) cachedDrawerPage.contentRoot.getParent()).removeView(cachedDrawerPage.contentRoot);
+        }
+        cachedHomePage = null;
+        cachedDrawerPage = null;
+    }
+
+    private PageSnapshot captureCurrentPageSnapshot() {
+        if (content == null) return null;
+        PageSnapshot s = new PageSnapshot();
+        s.contentRoot = content;
+        s.dockBar = dockBar;
+        s.views = new HashMap<>(views);
+        s.appViews = new ArrayList<>(appViews);
+        s.appRows = new ArrayList<>(appRows.size());
+        for (List<View> r : appRows) s.appRows.add(new ArrayList<>(r));
+        s.dockViews = new ArrayList<>(dockViews);
+        s.contentViews = new ArrayList<>(contentViews);
+        s.contentRows = new ArrayList<>(contentRows.size());
+        for (List<View> r : contentRows) s.contentRows.add(new ArrayList<>(r));
+        s.topPillViews = new ArrayList<>(topPillViews);
+        s.iconGlassViews = new ArrayList<>(iconGlassViews);
+        s.homeScroll = homeScroll;
+        s.drawerScroll = drawerScroll;
+        s.homePage = homePage;
+        s.drawerPage = drawerPage;
+        s.homeAppsRow = homeAppsRow;
+        s.homeAppsScroll = homeAppsScroll;
+        s.homeMoveHintView = homeMoveHintView;
+        s.drawerFocusTitle = drawerFocusTitle;
+        s.searchBar = searchBar;
+        s.header = header;
+        s.homeTopSpacer = homeTopSpacer;
+        s.recentSection = recentSection;
+        s.focusedFavorite = focusedFavorite;
+        s.homeSpringStage = homeSpringStage;
+        s.drawerSpringStage = drawerSpringStage;
+        s.recentSpringStage = recentSpringStage;
+        s.dockSpringLens = dockSpringLens;
+        s.homeIconsFirstRowHeight = homeIconsFirstRowHeight;
+        s.homeRowIconSpacing = homeRowIconSpacing;
+        s.cacheEpoch = pageCacheEpoch;
+        return s;
+    }
+
+    private void restorePageSnapshot(PageSnapshot s) {
+        content = s.contentRoot;
+        dockBar = s.dockBar;
+        views.clear(); views.putAll(s.views);
+        appViews.clear(); appViews.addAll(s.appViews);
+        appRows.clear(); for (List<View> r : s.appRows) appRows.add(new ArrayList<>(r));
+        dockViews.clear(); dockViews.addAll(s.dockViews);
+        contentViews.clear(); contentViews.addAll(s.contentViews);
+        contentRows.clear(); for (List<View> r : s.contentRows) contentRows.add(new ArrayList<>(r));
+        topPillViews.clear(); topPillViews.addAll(s.topPillViews);
+        iconGlassViews.clear(); iconGlassViews.addAll(s.iconGlassViews);
+        homeScroll = s.homeScroll;
+        drawerScroll = s.drawerScroll;
+        homePage = s.homePage;
+        drawerPage = s.drawerPage;
+        homeAppsRow = s.homeAppsRow;
+        homeAppsScroll = s.homeAppsScroll;
+        homeMoveHintView = s.homeMoveHintView;
+        drawerFocusTitle = s.drawerFocusTitle;
+        searchBar = s.searchBar;
+        header = s.header;
+        homeTopSpacer = s.homeTopSpacer;
+        recentSection = s.recentSection;
+        focusedFavorite = s.focusedFavorite;
+        homeSpringStage = s.homeSpringStage;
+        drawerSpringStage = s.drawerSpringStage;
+        recentSpringStage = s.recentSpringStage;
+        dockSpringLens = s.dockSpringLens;
+        homeIconsFirstRowHeight = s.homeIconsFirstRowHeight;
+        homeRowIconSpacing = s.homeRowIconSpacing;
+    }
+
     private void rebuildContentInPlace() {
         if(content==null || homeStage==null) {
             render();
             return;
         }
+        invalidatePageCache();
         stopSpringStages();
         bladePreviewTile=null;
         homeSpringStage=null; drawerSpringStage=null; recentSpringStage=null; dockSpringLens=null;
@@ -3015,49 +3212,104 @@ public final class MainActivity extends Activity {
     }
 
     private void switchLauncherPage(boolean allApps) {
-        if(drawer==allApps)return;
+        if(drawer==allApps) return;
+        if(!moving.isEmpty()) cancelMoveMode();
         hideKeyboard();
-        if(drawer){savedAllAppsScroll=drawerScroll==null?0:drawerScroll.getScrollY();allAppsPageFocus=lastFocus;}
-        else {savedHomeScroll=homeScroll==null?0:homeScroll.getScrollY();homePageFocus=lastFocus;}
-        if(pageTransitionOverlay!=null){pageTransitionOverlay.animate().cancel();root.removeView(pageTransitionOverlay);pageTransitionOverlay=null;}
-        final View outgoing=content;
-        if(outgoing!=null && outgoing.getParent() instanceof ViewGroup)((ViewGroup)outgoing.getParent()).removeView(outgoing);
-        drawer=allApps;search="";lastFocus=allApps?allAppsPageFocus:homePageFocus;
-        restoringPage=true;render();
-        final View incoming=content;
-        final ScrollView scrolling=drawer?drawerScroll:homeScroll;
-        final int y=drawer?savedAllAppsScroll:savedHomeScroll;
-        final int generation=serial;
-        final android.view.ViewTreeObserver observer=root.getViewTreeObserver();
-        final android.view.ViewTreeObserver.OnPreDrawListener holdScroll=new android.view.ViewTreeObserver.OnPreDrawListener(){
-            @Override public boolean onPreDraw(){
-                if(generation!=serial || !restoringPage){if(observer.isAlive())observer.removeOnPreDrawListener(this);return true;}
-                if(scrolling!=null)scrolling.scrollTo(0,y);
-                return true;
+        if(homeStage==null || content==null) {
+            drawer=allApps; search=""; lastFocus=allApps?allAppsPageFocus:homePageFocus;
+            render();
+            return;
+        }
+        if(drawer){ savedAllAppsScroll=drawerScroll==null?0:drawerScroll.getScrollY(); allAppsPageFocus=lastFocus; }
+        else { savedHomeScroll=homeScroll==null?0:homeScroll.getScrollY(); homePageFocus=lastFocus; }
+
+        stopSpringStages();
+        if(drawerSearchAnimator!=null) drawerSearchAnimator.cancel();
+        if(drawerScrollAnimator!=null){ drawerScrollAnimator.cancel(); drawerScrollAnimator=null; }
+        if(homeScrollAnimator!=null){ homeScrollAnimator.cancel(); homeScrollAnimator=null; }
+        if(pageTransitionOverlay!=null){ pageTransitionOverlay.animate().cancel(); if(pageTransitionOverlay.getParent() instanceof ViewGroup)((ViewGroup)pageTransitionOverlay.getParent()).removeView(pageTransitionOverlay); pageTransitionOverlay=null; }
+
+        final FrameLayout outgoing = content;
+        PageSnapshot snap = captureCurrentPageSnapshot();
+        if(drawer) cachedDrawerPage = snap; else cachedHomePage = snap;
+
+        outgoing.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        outgoing.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+
+        drawer = allApps;
+        search = "";
+        lastFocus = allApps ? allAppsPageFocus : homePageFocus;
+
+        PageSnapshot target = allApps ? cachedDrawerPage : cachedHomePage;
+        final FrameLayout incoming;
+        if(target != null && target.cacheEpoch == pageCacheEpoch && target.contentRoot != null && target.contentRoot.getParent() == homeStage) {
+            restorePageSnapshot(target);
+            incoming = target.contentRoot;
+            incoming.setDescendantFocusability(ViewGroup.FOCUS_AFTER_DESCENDANTS);
+            incoming.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            incoming.setVisibility(View.VISIBLE);
+            if(drawer && searchBar instanceof EditText && ((EditText) searchBar).getText().length() > 0) {
+                ((EditText) searchBar).setText("");
             }
-        };
-        observer.addOnPreDrawListener(holdScroll);
-        root.postDelayed(()->{
-            if(observer.isAlive())observer.removeOnPreDrawListener(holdScroll);
-            if(generation==serial && restoringPage){
-                if(scrolling!=null){scrolling.smoothScrollTo(0,y);scrolling.smoothScrollTo(0,y);scrolling.scrollTo(0,y);}
-                restoringPage=false;
-            }
-        },650);
-        if(outgoing!=null && !instantFocus()){
-            pageTransitionOverlay=outgoing;outgoing.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            if(outgoing instanceof ViewGroup)((ViewGroup)outgoing).setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-            root.addView(outgoing,new FrameLayout.LayoutParams(-1,-1));
+            if(!drawer) updateHeader();
+        } else {
+            // First-time mount for this page inside existing homeStage (no wallpaper/root teardown)
+            views.clear(); appViews.clear(); appRows.clear(); dockViews.clear();
+            contentViews.clear(); contentRows.clear(); topPillViews.clear(); iconGlassViews.clear();
+            homeSpringStage=null; drawerSpringStage=null; recentSpringStage=null; dockSpringLens=null;
+            dockBar=null; searchBar=null; drawerFocusTitle=null;
+            drawerScroll=null; homeScroll=null; homePage=null; drawerPage=null;
+            recentSection=null; homeTopSpacer=null; focusedFavorite=null;
+            homeAppsScroll=null; homeAppsRow=null; homeMoveHintView=null; homeIconsFirstRowHeight=0;
+
+            FrameLayout fresh = new FrameLayout(this);
+            fresh.setClipChildren(false);
+            int borderIdx = homeStageBorder != null ? homeStage.indexOfChild(homeStageBorder) : -1;
+            if(borderIdx >= 0) homeStage.addView(fresh, borderIdx, at(0, 0, screenWidth, screenHeight));
+            else homeStage.addView(fresh, at(0, 0, screenWidth, screenHeight));
+            content = fresh;
+            incoming = fresh;
+
+            if(drawer) renderDrawer(); else renderHome();
+            if(drawer || store.flag("show_dock", true)) buildDock();
+            wireNavigation();
+            syncSystemSoundMuting();
+        }
+
+        // Cross-fade smoothly (instant if instantFocus)
+        outgoing.animate().cancel();
+        incoming.animate().cancel();
+        if(instantFocus()) {
+            outgoing.setVisibility(View.GONE);
+            outgoing.setAlpha(1f);
+            incoming.setAlpha(1f);
+        } else {
             incoming.setAlpha(0f);
-            incoming.animate().alpha(1f).setDuration(220).setInterpolator(crispDecel).start();
-            outgoing.animate().alpha(0f).setDuration(180).setInterpolator(crispDecel).withEndAction(()->{
-                if(outgoing.getParent()==root)root.removeView(outgoing);
-                if(pageTransitionOverlay==outgoing)pageTransitionOverlay=null;
+            incoming.animate().alpha(1f).setDuration(180).setInterpolator(crispDecel).start();
+            outgoing.animate().alpha(0f).setDuration(150).setInterpolator(crispDecel).withEndAction(() -> {
+                if(outgoing != content) {
+                    outgoing.setVisibility(View.GONE);
+                    outgoing.setAlpha(1f);
+                }
             }).start();
+        }
+
+        View focusTarget = (lastFocus != null && !lastFocus.isEmpty()) ? views.get(lastFocus) : null;
+        if(focusTarget == null && !appViews.isEmpty()) focusTarget = appViews.get(0);
+        if(focusTarget == null && !dockViews.isEmpty()) focusTarget = dockViews.get(0);
+        final View ft = focusTarget;
+        if(ft != null) {
+            ft.post(() -> {
+                if(!destroyed && ft.isAttachedToWindow()) {
+                    ft.requestFocus();
+                    if(glassRefractionEnabled()) refreshIconGlassSurfaces();
+                }
+            });
         }
     }
     private void render() {
         if (destroyed) return;
+        invalidatePageCache();
         stopSpringStages(); homeSpringStage=null; drawerSpringStage=null; recentSpringStage=null; dockSpringLens=null;
         if(drawerSearchAnimator!=null)drawerSearchAnimator.cancel();
         drawerFocusTitle=null;
@@ -3066,7 +3318,7 @@ public final class MainActivity extends Activity {
         refreshWallpaperPalette();
         final String desiredFocus=lastFocus;
         serial++; views.clear(); appViews.clear();appRows.clear(); dockViews.clear(); contentViews.clear();contentRows.clear(); topPillViews.clear(); iconGlassViews.clear();
-        focusedFavorite=null; if(drawerScrollAnimator!=null){drawerScrollAnimator.cancel();drawerScrollAnimator=null;}if(homeScrollAnimator!=null){homeScrollAnimator.cancel();homeScrollAnimator=null;}drawerScrollTarget=-1;homeScrollTarget=-1;drawerScroll=null;homeScroll=null;homePage=null;drawerPage=null;recentSection=null;homeTopSpacer=null;homeIconsFirstRowHeight=0;
+        focusedFavorite=null; if(drawerScrollAnimator!=null){drawerScrollAnimator.cancel();drawerScrollAnimator=null;}if(homeScrollAnimator!=null){homeScrollAnimator.cancel();homeScrollAnimator=null;}drawerScrollTarget=-1;homeScrollTarget=-1;drawerScroll=null;homeScroll=null;homePage=null;drawerPage=null;recentSection=null;homeTopSpacer=null;homeIconsFirstRowHeight=0;homeAppsScroll=null;homeAppsRow=null;homeMoveHintView=null;
         screenWidth=getResources().getDisplayMetrics().widthPixels;
         screenHeight=getResources().getDisplayMetrics().heightPixels;
         scale=Math.min(screenWidth/1920f,screenHeight/1080f);
@@ -3923,10 +4175,11 @@ public final class MainActivity extends Activity {
             TextView title=text("Home",38,foreground()); title.setTypeface(medium);
             heading.addView(title,at(0,0,px(500),px(52)));
             boolean isGrid=isHomeGrid();
-            String moveHintText=isGrid?"◀ ⬥ ▶ ⬥ ▲ ⬥ ▼ Move tile · OK or Back to place":"◀ ⬥ ▶ Move tile · OK or Back to place";
+            String moveHintText=isGrid?"◀ ▶ ▲ ▼  Move · OK to place · Back to cancel":"◀ ▶  Move · OK to place · Back to cancel";
             TextView hint=text(!moving.isEmpty()?moveHintText:"",21,!moving.isEmpty()?accent():muted());
             hint.setTypeface(medium);
             hint.setGravity(Gravity.RIGHT|Gravity.CENTER_VERTICAL);
+            homeMoveHintView=hint;
             heading.addView(hint,at(px(480),px(5),innerWidth()-px(480),px(44)));
             int headingH=px(54);
             LinearLayout.LayoutParams headingParams=new LinearLayout.LayoutParams(-1,headingH);
@@ -3954,8 +4207,11 @@ public final class MainActivity extends Activity {
                 int tileW=iconTileWidth(iconSize,false);
                 int tileH=iconTileHeight(iconSize,false);
                 int iconSpacing="landscape".equals(iconShapeKey(false))?px(38):px(52);
+                homeRowIconSpacing=iconSpacing;
                 LinearLayout appsRow=new LinearLayout(this);appsRow.setClipChildren(false);appsRow.setClipToPadding(false);
                 appsRow.setPadding(px(88),rowTopPad,px(88),rowBotPad);
+                homeAppsScroll=appsScroll;
+                homeAppsRow=appsRow;
                 List<View> navigationRow=new ArrayList<>();appRows.add(navigationRow);
                 for(int i=0;i<favorite.size();i++) {
                     View tile=appTile(favorite.get(i),tileW,tileH,false);
@@ -6262,28 +6518,7 @@ public final class MainActivity extends Activity {
             boolean down=event.getAction()==KeyEvent.ACTION_DOWN;
             boolean ok=code==KeyEvent.KEYCODE_DPAD_CENTER||code==KeyEvent.KEYCODE_ENTER;
             if (!moving.isEmpty() && moving.equals(pkg)) {
-                if (down && event.getRepeatCount()==0) {
-                    if (drawer) {
-                        int cols = columns();
-                        int delta = code==KeyEvent.KEYCODE_DPAD_LEFT ? -1 :
-                                    code==KeyEvent.KEYCODE_DPAD_RIGHT ? 1 :
-                                    code==KeyEvent.KEYCODE_DPAD_UP ? -cols :
-                                    code==KeyEvent.KEYCODE_DPAD_DOWN ? cols : 0;
-                        if (delta != 0) { moveDrawerApp(pkg, delta); return true; }
-                    } else {
-                        boolean isGrid = isHomeGrid();
-                        int cols = columns();
-                        int delta = code==KeyEvent.KEYCODE_DPAD_LEFT ? -1 :
-                                    code==KeyEvent.KEYCODE_DPAD_RIGHT ? 1 :
-                                    (isGrid && code==KeyEvent.KEYCODE_DPAD_UP) ? -cols :
-                                    (isGrid && code==KeyEvent.KEYCODE_DPAD_DOWN) ? cols : 0;
-                        if (delta != 0) { moveFavorite(pkg, delta); return true; }
-                    }
-                }
-                if (ok) {
-                    if (!down) { moving=""; render(); }
-                    return true;
-                }
+                return handleMoveModeKey(event);
             }
             if(down && code==KeyEvent.KEYCODE_DPAD_UP && !drawer && !recent && (heroPanel==null || heroPanel.getVisibility()!=View.VISIBLE)) {
                 boolean isTopRow = appRows.isEmpty() || appRows.get(0).contains(v);
@@ -7125,7 +7360,7 @@ public final class MainActivity extends Activity {
         });
         add(labels,actions,"§HOME ROW",null);
         add(labels,actions,pinned?"Move on Home":"Add to Home",()->{
-            if (pinned) { drawer=false; moving=pkg; lastFocus=pkg; render(); }
+            if (pinned) { closeBlade(); enterMoveMode(pkg, false); }
             else {
                 List<String> removed=store.list("removed_favorites"); removed.remove(pkg); store.list("removed_favorites",removed);
                 if (!favorite.contains(pkg)) favorite.add(pkg);
@@ -7134,14 +7369,8 @@ public final class MainActivity extends Activity {
         });
         if (drawer) {
             add(labels,actions,"Reorder in All Apps",()->{
-                store.set("drawer_sort","custom");
-                refreshApps();
-                drawer=true;
-                moving=pkg;
-                lastFocus=pkg;
                 closeBlade();
-                render();
-                toast("Use D-Pad to move · Press OK to place");
+                enterMoveMode(pkg, true);
             });
         }
         if (pinned) {
@@ -7204,6 +7433,380 @@ public final class MainActivity extends Activity {
         });
         menu(name(pkg),labels,actions,null);
     }
+    private void enterMoveMode(String pkg, boolean inDrawer) {
+        if (pkg == null || pkg.isEmpty()) return;
+        if (inDrawer) {
+            store.set("drawer_sort", "custom");
+            refreshApps();
+        }
+        List<String> baseOrder;
+        if (!inDrawer) {
+            baseOrder = new ArrayList<>(favorites());
+        } else {
+            baseOrder = new ArrayList<>();
+            List<String> hidden = store.list("hidden_apps");
+            for (AppCatalog.App a : apps) {
+                if (!hidden.contains(a.pkg)) baseOrder.add(a.pkg);
+            }
+        }
+        if (!baseOrder.contains(pkg)) return;
+        moveOriginalOrder = new ArrayList<>(baseOrder);
+        moveWorkingOrder = new ArrayList<>(baseOrder);
+        moving = pkg;
+        lastFocus = pkg;
+        lastMoveRepeatMs = 0L;
+
+        View existing = (drawer == inDrawer) ? views.get(pkg) : null;
+        if (existing != null && appViews.contains(existing) && existing.isAttachedToWindow()) {
+            applyMoveModeVisuals(true);
+            existing.requestFocus();
+            if (sfx != null) sfx.playSelect(existing, screenWidth);
+            return;
+        }
+        drawer = inDrawer;
+        render();
+        if (root != null) {
+            root.post(() -> {
+                if (!moving.isEmpty()) {
+                    applyMoveModeVisuals(true);
+                    View t = views.get(moving);
+                    if (t != null) t.requestFocus();
+                }
+            });
+        }
+    }
+
+    private boolean handleMoveModeKey(KeyEvent event) {
+        if (event == null || moving.isEmpty()) return false;
+        int code = event.getKeyCode();
+        boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+        boolean up = event.getAction() == KeyEvent.ACTION_UP;
+        if (code == KeyEvent.KEYCODE_DPAD_LEFT || code == KeyEvent.KEYCODE_DPAD_RIGHT
+                || code == KeyEvent.KEYCODE_DPAD_UP || code == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (!down) return true;
+            long now = android.os.SystemClock.uptimeMillis();
+            if (event.getRepeatCount() > 0 && now - lastMoveRepeatMs < 130L) return true;
+            lastMoveRepeatMs = now;
+            boolean isGrid = drawer || isHomeGrid();
+            int cols = columns(drawer);
+            int delta = code == KeyEvent.KEYCODE_DPAD_LEFT ? -1
+                    : code == KeyEvent.KEYCODE_DPAD_RIGHT ? 1
+                    : (isGrid && code == KeyEvent.KEYCODE_DPAD_UP) ? -cols
+                    : (isGrid && code == KeyEvent.KEYCODE_DPAD_DOWN) ? cols : 0;
+            if (delta != 0) {
+                stepMoveInPlace(delta, code);
+            } else {
+                bumpMoveBoundary(0, code == KeyEvent.KEYCODE_DPAD_UP ? -1 : 1);
+            }
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_DPAD_CENTER || code == KeyEvent.KEYCODE_ENTER) {
+            if (up) commitMoveMode();
+            return true;
+        }
+        if (code == KeyEvent.KEYCODE_BACK || code == KeyEvent.KEYCODE_ESCAPE) {
+            if (up) cancelMoveMode();
+            return true;
+        }
+        return false;
+    }
+
+    private void bumpMoveBoundary(int dirX, int dirY) {
+        View tile = views.get(moving);
+        if (tile == null) return;
+        if (sfx != null) sfx.playDetent(0.5f, 15);
+        float bx = dirX * px(14);
+        float by = dirY * px(10);
+        tile.animate().cancel();
+        tile.animate()
+                .translationX(bx)
+                .translationY(by)
+                .setDuration(75)
+                .setInterpolator(crispDecel)
+                .withEndAction(() -> tile.animate()
+                        .translationX(0f)
+                        .translationY(0f)
+                        .setDuration(140)
+                        .setInterpolator(crispDecel)
+                        .start())
+                .start();
+    }
+
+    private void applyMoveModeVisuals(boolean active) {
+        String hintStr = (drawer || isHomeGrid())
+                ? "◀ ▶ ▲ ▼  Move · OK to place · Back to cancel"
+                : "◀ ▶  Move · OK to place · Back to cancel";
+        if (homeMoveHintView != null) {
+            homeMoveHintView.setText(active ? hintStr : "");
+            homeMoveHintView.setTextColor(active ? accent() : muted());
+        }
+        if (drawer && drawerFocusTitle != null) {
+            if (active) {
+                drawerFocusTitle.setText("Moving: " + name(moving) + " · OK to place · Back to cancel");
+                drawerFocusTitle.setTextColor(accent());
+            } else {
+                drawerFocusTitle.setText(name(lastFocus));
+                drawerFocusTitle.setTextColor(foreground());
+            }
+        }
+        SpringStage activeStage = drawer ? drawerSpringStage : homeSpringStage;
+        if (active && activeStage != null) {
+            activeStage.hideImmediate();
+        }
+        View movingTile = views.get(moving);
+        for (View v : appViews) {
+            if (v == null) continue;
+            boolean isHeld = active && v == movingTile;
+            View pic = v.findViewWithTag("tile_picture");
+            View ring = v.findViewWithTag("tile_focus_ring");
+            if (active) {
+                if (isHeld) {
+                    v.animate().alpha(1f).translationZ(px(28)).setDuration(160).setInterpolator(crispDecel).start();
+                    if (pic != null) {
+                        pic.animate().scaleX(1.13f).scaleY(1.13f).translationY(-px(12)).translationZ(px(20))
+                                .setDuration(180).setInterpolator(crispDecel).start();
+                    }
+                    if (ring != null) {
+                        ring.setElevation(px(26));
+                        ring.setVisibility(View.VISIBLE);
+                        ring.setAlpha(1f);
+                        ring.invalidate();
+                    }
+                } else {
+                    v.animate().alpha(0.58f).translationZ(0f).setDuration(160).setInterpolator(crispDecel).start();
+                    if (pic != null) {
+                        pic.animate().scaleX(0.95f).scaleY(0.95f).translationY(0f).translationZ(0f)
+                                .setDuration(160).setInterpolator(crispDecel).start();
+                    }
+                    if (ring != null) {
+                        ring.setVisibility(View.GONE);
+                    }
+                }
+            } else {
+                boolean isFocused = v.isFocused() || v == movingTile;
+                float zoom = focusZoomScale(drawer, drawer);
+                v.animate().alpha(1f).translationZ(isFocused ? px(16) : 0f).setDuration(180).setInterpolator(crispDecel).start();
+                if (pic != null) {
+                    pic.animate().scaleX(isFocused ? zoom : 1f).scaleY(isFocused ? zoom : 1f)
+                            .translationY(isFocused ? focusLift(drawer) : 0f)
+                            .translationZ(isFocused ? px(12) : 0f)
+                            .setDuration(190).setInterpolator(crispDecel).start();
+                }
+                if (ring != null) {
+                    boolean showStatic = isFocused && !springFocusActive(drawer) && !"none".equals(focusGlassStyle(drawer));
+                    ring.setVisibility(showStatic ? View.VISIBLE : View.GONE);
+                    ring.invalidate();
+                }
+            }
+        }
+    }
+
+    private void stepMoveInPlace(int delta, int keyCode) {
+        if (moving.isEmpty() || appViews.isEmpty()) return;
+        View tile = views.get(moving);
+        int from = appViews.indexOf(tile);
+        if (tile == null || from < 0) return;
+        int to = Math.max(0, Math.min(appViews.size() - 1, from + delta));
+        if (to == from) {
+            int dx = keyCode == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ? 1 : 0;
+            int dy = keyCode == KeyEvent.KEYCODE_DPAD_UP ? -1 : keyCode == KeyEvent.KEYCODE_DPAD_DOWN ? 1 : 0;
+            bumpMoveBoundary(dx, dy);
+            return;
+        }
+        if (sfx != null) sfx.playDetent(0.5f, Math.max(10, Math.min(90, to * 100 / Math.max(1, appViews.size() - 1))));
+        reorderVisibleTilesInPlace(from, to);
+        if (moveWorkingOrder != null && from < moveWorkingOrder.size()) {
+            String movedPkg = moveWorkingOrder.remove(from);
+            moveWorkingOrder.add(Math.min(to, moveWorkingOrder.size()), movedPkg);
+        }
+    }
+
+    private void reorderVisibleTilesInPlace(int from, int to) {
+        if (from == to || from < 0 || to < 0 || from >= appViews.size() || to >= appViews.size()) return;
+        final View movedTile = appViews.get(from);
+
+        // Single-row horizontal rail on Home
+        if (!drawer && !isHomeGrid() && homeAppsRow != null && homeAppsRow.getChildCount() == appViews.size()) {
+            final Map<View, Float> oldX = new HashMap<>(appViews.size() * 2);
+            for (View v : appViews) {
+                oldX.put(v, v.getLeft() + v.getTranslationX());
+            }
+            appViews.remove(from);
+            appViews.add(to, movedTile);
+            if (!appRows.isEmpty()) {
+                appRows.get(0).clear();
+                appRows.get(0).addAll(appViews);
+            }
+            homeAppsRow.removeViewAt(from);
+            homeAppsRow.addView(movedTile, to);
+            for (int i = 0; i < homeAppsRow.getChildCount(); i++) {
+                View c = homeAppsRow.getChildAt(i);
+                ViewGroup.LayoutParams lp = c.getLayoutParams();
+                if (lp instanceof LinearLayout.LayoutParams) {
+                    ((LinearLayout.LayoutParams) lp).rightMargin = (i + 1 < homeAppsRow.getChildCount()) ? homeRowIconSpacing : 0;
+                }
+            }
+            homeAppsRow.requestLayout();
+            movedTile.requestFocus();
+            final android.view.ViewTreeObserver vto = homeAppsRow.getViewTreeObserver();
+            vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+                @Override public boolean onPreDraw() {
+                    if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                    for (View v : appViews) {
+                        Float prev = oldX.get(v);
+                        if (prev == null) continue;
+                        float dx = prev - v.getLeft();
+                        if (Math.abs(dx) > 0.5f) {
+                            v.animate().cancel();
+                            v.setTranslationX(dx);
+                            v.animate()
+                                    .translationX(0f)
+                                    .setDuration(220)
+                                    .setInterpolator(crispDecel)
+                                    .withEndAction(v == movedTile ? () -> {
+                                        if (glassRefractionEnabled()) refreshIconGlassSurfaces();
+                                    } : null)
+                                    .start();
+                        }
+                    }
+                    revealHorizontalFocus(movedTile, 0);
+                    return true;
+                }
+            });
+            return;
+        }
+
+        // Grid layout (Home Grid or All Apps Drawer)
+        final Map<View, int[]> oldLoc = new HashMap<>(appViews.size() * 2);
+        for (View v : appViews) {
+            int[] loc = new int[2];
+            v.getLocationInWindow(loc);
+            oldLoc.put(v, loc);
+        }
+        // Collect row containers in order
+        List<LinearLayout> rowContainers = new ArrayList<>();
+        List<Integer> rowCaps = new ArrayList<>();
+        for (List<View> row : appRows) {
+            if (row.isEmpty()) continue;
+            android.view.ViewParent p = row.get(0).getParent();
+            if (p instanceof LinearLayout) {
+                rowContainers.add((LinearLayout) p);
+                rowCaps.add(row.size());
+            }
+        }
+        if (rowContainers.isEmpty()) return;
+
+        appViews.remove(from);
+        appViews.add(to, movedTile);
+
+        // Detach all tiles from their rows and re-insert in new order preserving row capacities & margins
+        List<ViewGroup.LayoutParams> slotLps = new ArrayList<>(appViews.size());
+        for (LinearLayout rc : rowContainers) {
+            for (int i = 0; i < rc.getChildCount(); i++) {
+                slotLps.add(rc.getChildAt(i).getLayoutParams());
+            }
+            rc.removeAllViews();
+        }
+        int idx = 0;
+        for (int r = 0; r < rowContainers.size(); r++) {
+            LinearLayout rc = rowContainers.get(r);
+            int cap = rowCaps.get(r);
+            List<View> navRow = appRows.get(r);
+            navRow.clear();
+            for (int c = 0; c < cap && idx < appViews.size(); c++) {
+                View tile = appViews.get(idx);
+                ViewGroup.LayoutParams lp = idx < slotLps.size() ? slotLps.get(idx) : tile.getLayoutParams();
+                rc.addView(tile, lp);
+                navRow.add(tile);
+                idx++;
+            }
+        }
+        wireNavigation();
+        movedTile.requestFocus();
+        final View anchor = rowContainers.get(0);
+        final android.view.ViewTreeObserver vto = anchor.getViewTreeObserver();
+        vto.addOnPreDrawListener(new android.view.ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (vto.isAlive()) vto.removeOnPreDrawListener(this);
+                int[] cur = new int[2];
+                for (View v : appViews) {
+                    int[] prev = oldLoc.get(v);
+                    if (prev == null) continue;
+                    v.getLocationInWindow(cur);
+                    float dx = prev[0] - cur[0];
+                    float dy = prev[1] - cur[1];
+                    if (Math.abs(dx) > 0.5f || Math.abs(dy) > 0.5f) {
+                        v.animate().cancel();
+                        v.setTranslationX(dx);
+                        v.setTranslationY(dy);
+                        v.animate()
+                                .translationX(0f)
+                                .translationY(0f)
+                                .setDuration(220)
+                                .setInterpolator(crispDecel)
+                                .withEndAction(v == movedTile ? () -> {
+                                    if (glassRefractionEnabled()) refreshIconGlassSurfaces();
+                                } : null)
+                                .start();
+                    }
+                }
+                if (!drawer && homeScroll != null) positionHomeSection(movedTile);
+                else if (drawer && drawerScroll != null) centerDrawerChild(movedTile);
+                return true;
+            }
+        });
+    }
+
+    private void commitMoveMode() {
+        if (moving.isEmpty()) return;
+        String placedPkg = moving;
+        if (moveWorkingOrder != null && !moveWorkingOrder.isEmpty()) {
+            if (!drawer) {
+                store.list("favorites", moveWorkingOrder);
+            } else {
+                List<String> fullCustom = new ArrayList<>(moveWorkingOrder);
+                for (AppCatalog.App a : apps) {
+                    if (!fullCustom.contains(a.pkg)) fullCustom.add(a.pkg);
+                }
+                store.list("custom_drawer_order", fullCustom);
+                store.set("drawer_sort", "custom");
+                refreshApps();
+            }
+        }
+        moving = "";
+        moveOriginalOrder = null;
+        moveWorkingOrder = null;
+        lastFocus = placedPkg;
+        applyMoveModeVisuals(false);
+        View tile = views.get(placedPkg);
+        if (tile != null) {
+            tile.requestFocus();
+            if (sfx != null) sfx.playSelect(tile, screenWidth);
+        }
+        if (glassRefractionEnabled()) refreshIconGlassSurfaces();
+    }
+
+    private void cancelMoveMode() {
+        if (moving.isEmpty()) return;
+        String pkg = moving;
+        if (sfx != null) sfx.playBack();
+        if (moveOriginalOrder != null && moveWorkingOrder != null && !moveOriginalOrder.equals(moveWorkingOrder)) {
+            int curIdx = moveWorkingOrder.indexOf(pkg);
+            int origIdx = moveOriginalOrder.indexOf(pkg);
+            if (curIdx >= 0 && origIdx >= 0 && curIdx < appViews.size() && origIdx < appViews.size()) {
+                reorderVisibleTilesInPlace(curIdx, origIdx);
+            }
+        }
+        moving = "";
+        moveOriginalOrder = null;
+        moveWorkingOrder = null;
+        lastFocus = pkg;
+        applyMoveModeVisuals(false);
+        View tile = views.get(pkg);
+        if (tile != null) tile.requestFocus();
+        if (glassRefractionEnabled()) refreshIconGlassSurfaces();
+    }
+
     private void moveFavorite(String pkg,int delta) {
         List<String> list=favorites(); int from=list.indexOf(pkg);
         if (from<0) return;
@@ -7376,11 +7979,9 @@ public final class MainActivity extends Activity {
             List<String> favs=favorites();
             if(favs.isEmpty()){toast("No apps on Home to arrange");return;}
             closeBlade();
-            drawer=false;
-            moving=favs.get(0);
-            lastFocus=favs.get(0);
-            render();
-            toast("Use D-Pad to move · Press OK to place");
+            String startPkg=(focusedFavorite!=null && views.containsValue(focusedFavorite)) ? lastFocus : favs.get(0);
+            if(!favs.contains(startPkg)) startPkg=favs.get(0);
+            enterMoveMode(startPkg, false);
         });
 
         add(labels,actions,"Separate TV utilities on Home: "+onOff(store.flag("group_utilities",true)),()->{
@@ -7445,13 +8046,7 @@ public final class MainActivity extends Activity {
         add(labels,actions,"Arrange All Apps drawer ↗",()->{
             if(apps.isEmpty()){toast("No apps to arrange");return;}
             closeBlade();
-            store.set("drawer_sort","custom");
-            refreshApps();
-            drawer=true;
-            moving=apps.get(0).pkg;
-            lastFocus=apps.get(0).pkg;
-            render();
-            toast("Use D-Pad (◀ ▶ ▲ ▼) to reorder · Press OK to place");
+            enterMoveMode(apps.get(0).pkg, true);
         });
 
         add(labels,actions,"All Apps grid density: "+colsLabel,()->choice("All Apps grid density",
