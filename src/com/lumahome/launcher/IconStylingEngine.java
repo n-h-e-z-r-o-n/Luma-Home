@@ -163,9 +163,21 @@ public final class IconStylingEngine {
         }
     };
 
+    private static final java.util.concurrent.ConcurrentHashMap<String, Long> sPackageRevisions =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static final LruCache<String, Path> sShapePathCache = new LruCache<>(64);
+
+    public static void invalidatePackage(String pkg) {
+        if (pkg != null) {
+            sPackageRevisions.remove(pkg);
+        }
+    }
+
     public static void clearCache() {
         sCache.evictAll();
         sGlyphCache.evictAll();
+        sPackageRevisions.clear();
     }
 
     public static Drawable getStyledIcon(Context context, String pkg, Drawable original, int width, int height, Config config) {
@@ -173,8 +185,18 @@ public final class IconStylingEngine {
         int targetW = Math.max(16, width > 0 ? width : 160);
         int targetH = Math.max(16, height > 0 ? height : 160);
         int targetMin = Math.min(targetW, targetH);
-        long revision=0;
-        if(pkg!=null)try { revision=context.getPackageManager().getPackageInfo(pkg,0).lastUpdateTime; }catch(Exception ignored){}
+        long revision = 0;
+        if (pkg != null) {
+            Long cachedRev = sPackageRevisions.get(pkg);
+            if (cachedRev != null) {
+                revision = cachedRev;
+            } else {
+                try {
+                    revision = context.getPackageManager().getPackageInfo(pkg, 0).lastUpdateTime;
+                } catch (Exception ignored) {}
+                sPackageRevisions.put(pkg, revision);
+            }
+        }
         String key = config.cacheKey(pkg != null ? pkg : "sample", targetW, targetH)+":"+revision;
         if(original instanceof BitmapDrawable)key+=":"+((BitmapDrawable)original).getBitmap().getGenerationId();
         Drawable cached = sCache.get(key);
@@ -218,7 +240,9 @@ public final class IconStylingEngine {
                 original.setBounds(bounds);
             }
             // Trim transparent borders only - NEVER strip backgrounds or segment glyphs
-            return trimTransparent(bitmap);
+            Bitmap trimmed = trimTransparent(bitmap);
+            if (trimmed != bitmap) bitmap.recycle();
+            return trimmed;
         } catch (Throwable t) {
             return null;
         }
@@ -232,10 +256,23 @@ public final class IconStylingEngine {
         Path path = reuse != null ? reuse : new Path();
         path.reset();
         if (baseBounds == null || baseBounds.width() <= 0f || baseBounds.height() <= 0f) return path;
-        float L = baseBounds.left - outset;
-        float T = baseBounds.top - outset;
-        float R = baseBounds.right + outset;
-        float B = baseBounds.bottom + outset;
+        int bwQ = Math.round(baseBounds.width() * 2f);
+        int bhQ = Math.round(baseBounds.height() * 2f);
+        int outQ = Math.round(outset * 4f);
+        String cacheKey = (shape != null ? shape : "squircle") + ":" + bwQ + "x" + bhQ + ":" + outQ;
+        Path cached = sShapePathCache.get(cacheKey);
+        if (cached != null) {
+            path.set(cached);
+            if (baseBounds.left != 0f || baseBounds.top != 0f) {
+                path.offset(baseBounds.left, baseBounds.top);
+            }
+            return path;
+        }
+        Path built = new Path();
+        float L = -outset;
+        float T = -outset;
+        float R = baseBounds.width() + outset;
+        float B = baseBounds.height() + outset;
         float w = R - L;
         float h = B - T;
         if (w <= 0.5f || h <= 0.5f) return path;
@@ -248,16 +285,12 @@ public final class IconStylingEngine {
         if ("teardrop".equals(shape)) {
             float rBig = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.5f + outset));
             float rTip = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.11f + outset));
-            path.addRoundRect(r, new float[]{rBig, rBig, rBig, rBig, rTip, rTip, rBig, rBig}, Path.Direction.CW);
-            return path;
-        }
-        if ("petal".equals(shape)) {
+            built.addRoundRect(r, new float[]{rBig, rBig, rBig, rBig, rTip, rTip, rBig, rBig}, Path.Direction.CW);
+        } else if ("petal".equals(shape)) {
             float rBig = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.48f + outset));
             float rSharp = Math.min(minDim * 0.5f, Math.max(0f, baseMin * 0.10f + outset));
-            path.addRoundRect(r, new float[]{rBig, rBig, rSharp, rSharp, rBig, rBig, rSharp, rSharp}, Path.Direction.CW);
-            return path;
-        }
-        if ("superellipse".equals(shape)) {
+            built.addRoundRect(r, new float[]{rBig, rBig, rSharp, rSharp, rBig, rBig, rSharp, rSharp}, Path.Direction.CW);
+        } else if ("superellipse".equals(shape)) {
             float rx = w * 0.5f;
             float ry = h * 0.5f;
             double exp = 2.0 / 4.4;
@@ -267,13 +300,11 @@ public final class IconStylingEngine {
                 double ca = Math.cos(a), sa = Math.sin(a);
                 float x = (float) (cx + rx * Math.signum(ca) * Math.pow(Math.abs(ca), exp));
                 float y = (float) (cy + ry * Math.signum(sa) * Math.pow(Math.abs(sa), exp));
-                if (i == 0) path.moveTo(x, y);
-                else path.lineTo(x, y);
+                if (i == 0) built.moveTo(x, y);
+                else built.lineTo(x, y);
             }
-            path.close();
-            return path;
-        }
-        if ("scallop".equals(shape)) {
+            built.close();
+        } else if ("scallop".equals(shape)) {
             float baseHalf = baseMin * 0.5f;
             float amp = baseHalf * 0.068f;
             float meanR = Math.max(1f, minDim * 0.5f - amp);
@@ -285,13 +316,11 @@ public final class IconStylingEngine {
                 float rad = Math.max(1f, meanR + (float) (amp * Math.cos(8.0 * a)));
                 float x = cx + rad * scaleX * (float) Math.cos(a);
                 float y = cy + rad * scaleY * (float) Math.sin(a);
-                if (i == 0) path.moveTo(x, y);
-                else path.lineTo(x, y);
+                if (i == 0) built.moveTo(x, y);
+                else built.lineTo(x, y);
             }
-            path.close();
-            return path;
-        }
-        if ("hexagon".equals(shape)) {
+            built.close();
+        } else if ("hexagon".equals(shape)) {
             float rx = baseBounds.width() * 0.495f + outset * 1.12f;
             float ry = baseBounds.height() * 0.455f + outset;
             float[] vx = {cx - rx, cx - rx * 0.50f, cx + rx * 0.50f, cx + rx, cx + rx * 0.50f, cx - rx * 0.50f};
@@ -304,50 +333,44 @@ public final class IconStylingEngine {
                 float sy = vy[i] + (vy[prev] - vy[i]) * t;
                 float ex = vx[i] + (vx[next] - vx[i]) * t;
                 float ey = vy[i] + (vy[next] - vy[i]) * t;
-                if (i == 0) path.moveTo(sx, sy);
-                else path.lineTo(sx, sy);
-                path.quadTo(vx[i], vy[i], ex, ey);
+                if (i == 0) built.moveTo(sx, sy);
+                else built.lineTo(sx, sy);
+                built.quadTo(vx[i], vy[i], ex, ey);
             }
-            path.close();
-            return path;
-        }
-        if ("octagon".equals(shape)) {
+            built.close();
+        } else if ("octagon".equals(shape)) {
             float baseCut = baseMin * 0.24f;
             float cut = Math.max(0f, Math.min(minDim * 0.44f, baseCut + outset * 0.5858f));
             if (cut <= 1f) {
-                path.addRect(r, Path.Direction.CW);
+                built.addRect(r, Path.Direction.CW);
             } else {
-                path.moveTo(L + cut, T);
-                path.lineTo(R - cut, T);
-                path.lineTo(R, T + cut);
-                path.lineTo(R, B - cut);
-                path.lineTo(R - cut, B);
-                path.lineTo(L + cut, B);
-                path.lineTo(L, B - cut);
-                path.lineTo(L, T + cut);
-                path.close();
+                built.moveTo(L + cut, T);
+                built.lineTo(R - cut, T);
+                built.lineTo(R, T + cut);
+                built.lineTo(R, B - cut);
+                built.lineTo(R - cut, B);
+                built.lineTo(L + cut, B);
+                built.lineTo(L, B - cut);
+                built.lineTo(L, T + cut);
+                built.close();
             }
-            return path;
-        }
-        if ("shield".equals(shape)) {
+        } else if ("shield".equals(shape)) {
             float rTop = Math.min(w * 0.28f, Math.max(2f, baseMin * 0.18f + outset));
             float yMid = T + h * 0.48f;
             float tipW = Math.max(2f, w * 0.055f);
             float tipLift = Math.max(1f, h * 0.024f);
             float tipY = B + Math.max(0f, outset * 0.12f);
-            path.moveTo(L + rTop, T);
-            path.lineTo(R - rTop, T);
-            path.arcTo(new RectF(R - rTop * 2f, T, R, T + rTop * 2f), 270f, 90f, false);
-            path.lineTo(R, yMid);
-            path.cubicTo(R, T + h * 0.72f, cx + w * 0.24f, B - h * 0.07f, cx + tipW, tipY - tipLift);
-            path.quadTo(cx, tipY, cx - tipW, tipY - tipLift);
-            path.cubicTo(cx - w * 0.24f, B - h * 0.07f, L, T + h * 0.72f, L, yMid);
-            path.lineTo(L, T + rTop);
-            path.arcTo(new RectF(L, T, L + rTop * 2f, T + rTop * 2f), 180f, 90f, false);
-            path.close();
-            return path;
-        }
-        if ("cushion".equals(shape)) {
+            built.moveTo(L + rTop, T);
+            built.lineTo(R - rTop, T);
+            built.arcTo(new RectF(R - rTop * 2f, T, R, T + rTop * 2f), 270f, 90f, false);
+            built.lineTo(R, yMid);
+            built.cubicTo(R, T + h * 0.72f, cx + w * 0.24f, B - h * 0.07f, cx + tipW, tipY - tipLift);
+            built.quadTo(cx, tipY, cx - tipW, tipY - tipLift);
+            built.cubicTo(cx - w * 0.24f, B - h * 0.07f, L, T + h * 0.72f, L, yMid);
+            built.lineTo(L, T + rTop);
+            built.arcTo(new RectF(L, T, L + rTop * 2f, T + rTop * 2f), 180f, 90f, false);
+            built.close();
+        } else if ("cushion".equals(shape)) {
             float rx = w * 0.5f;
             float ry = h * 0.5f;
             int steps = 96;
@@ -355,19 +378,23 @@ public final class IconStylingEngine {
                 double a = (2.0 * Math.PI * i) / steps;
                 float x = cx + rx * (float) (0.915 * Math.cos(a) + 0.085 * Math.cos(3.0 * a));
                 float y = cy + ry * (float) (0.915 * Math.sin(a) - 0.085 * Math.sin(3.0 * a));
-                if (i == 0) path.moveTo(x, y);
-                else path.lineTo(x, y);
+                if (i == 0) built.moveTo(x, y);
+                else built.lineTo(x, y);
             }
-            path.close();
-            return path;
-        }
-
-        float baseRad = getShapeCornerRadius(shape, baseMin);
-        float rad = Math.min(minDim * 0.5f, Math.max(0f, baseRad + outset));
-        if (rad >= minDim * 0.5f - 0.5f && Math.abs(w - h) <= 1f) {
-            path.addOval(r, Path.Direction.CW);
+            built.close();
         } else {
-            path.addRoundRect(r, rad, rad, Path.Direction.CW);
+            float baseRad = getShapeCornerRadius(shape, baseMin);
+            float rad = Math.min(minDim * 0.5f, Math.max(0f, baseRad + outset));
+            if (rad >= minDim * 0.5f - 0.5f && Math.abs(w - h) <= 1f) {
+                built.addOval(r, Path.Direction.CW);
+            } else {
+                built.addRoundRect(r, rad, rad, Path.Direction.CW);
+            }
+        }
+        sShapePathCache.put(cacheKey, built);
+        path.set(built);
+        if (baseBounds.left != 0f || baseBounds.top != 0f) {
+            path.offset(baseBounds.left, baseBounds.top);
         }
         return path;
     }
@@ -497,14 +524,21 @@ public final class IconStylingEngine {
 
     /** Detect a complete artwork tile by alpha coverage, never by package or backing color. */
     private static boolean hasArtworkBacking(Bitmap artwork) {
-        int opaque=0,total=0;
-        for(int y=0;y<32;y++) for(int x=0;x<32;x++) {
-            int c=artwork.getPixel(Math.min(artwork.getWidth()-1,(int)((x+.5f)*artwork.getWidth()/32)),
-                    Math.min(artwork.getHeight()-1,(int)((y+.5f)*artwork.getHeight()/32)));
-            if(Color.alpha(c)>=240)opaque++;
-            total++;
+        int aw = artwork.getWidth(), ah = artwork.getHeight();
+        if (aw <= 0 || ah <= 0) return false;
+        int[] px = new int[aw * ah];
+        artwork.getPixels(px, 0, aw, 0, 0, aw, ah);
+        int opaque = 0, total = 0;
+        for (int y = 0; y < 32; y++) {
+            int sy = Math.min(ah - 1, (int) ((y + .5f) * ah / 32));
+            int row = sy * aw;
+            for (int x = 0; x < 32; x++) {
+                int sx = Math.min(aw - 1, (int) ((x + .5f) * aw / 32));
+                if ((px[row + sx] >>> 24) >= 240) opaque++;
+                total++;
+            }
         }
-        return opaque >= total*.85f;
+        return opaque >= total * .85f;
     }
 
     /**
@@ -782,19 +816,27 @@ public final class IconStylingEngine {
             Bitmap raw=foreground==null?null:rasterize(foreground,analysis);
             if(raw!=null){
                 Bitmap trimmed=trimTransparent(raw);
+                if (trimmed != raw) raw.recycle();
                 if(trimmed!=null){
                     Glyph separated=curatedGlyph(trimmed,"android foreground");
                     if(separated!=null){
                         long weight=0,luminance=0;
-                        java.util.HashSet<Integer> tones=new java.util.HashSet<>();
-                        for(int y=0;y<trimmed.getHeight();y++)for(int x=0;x<trimmed.getWidth();x++){
-                            int pixel=trimmed.getPixel(x,y),alpha=pixel>>>24;
+                        int tw=trimmed.getWidth(), th=trimmed.getHeight();
+                        int[] tpx=new int[tw*th];
+                        trimmed.getPixels(tpx,0,tw,0,0,tw,th);
+                        boolean[] seenTones=new boolean[4096];
+                        int toneCount=0;
+                        for(int i=0;i<tpx.length;i++){
+                            int pixel=tpx[i],alpha=pixel>>>24;
                             weight+=alpha;luminance+=(long)alpha*lum((pixel>>16)&255,(pixel>>8)&255,pixel&255);
-                            if(alpha>160)tones.add(((pixel>>20)&15)<<8|((pixel>>12)&15)<<4|((pixel>>4)&15));
+                            if(alpha>160){
+                                int keyTone=((pixel>>20)&15)<<8|((pixel>>12)&15)<<4|((pixel>>4)&15);
+                                if(!seenTones[keyTone]){seenTones[keyTone]=true;toneCount++;}
+                            }
                         }
                         separated.domLum=weight==0?128:(int)(luminance/weight);separated.lumSpread=64;
                         separated.method="android-foreground";
-                        if(tones.size()<=24)glyph=separated;else glyph.fail("illustrated foreground preserved");
+                        if(toneCount<=24)glyph=separated;else glyph.fail("illustrated foreground preserved");
                     }
                 }
             }

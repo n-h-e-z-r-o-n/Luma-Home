@@ -4,6 +4,12 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.os.Handler;
+import android.os.Looper;
+import android.view.View;
+import java.lang.ref.WeakReference;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Emulates the Liquid Glass 2.0 optical pipeline (QWEA0/Liquid-Glass-Android):
@@ -16,6 +22,130 @@ import android.graphics.RectF;
  */
 final class LiquidGlassRenderer {
     private LiquidGlassRenderer() {}
+
+    private static final Handler sMainHandler = new Handler(Looper.getMainLooper());
+    private static final ExecutorService sRenderExecutor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "LumaLiquidGlass");
+        t.setDaemon(true);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        return t;
+    });
+
+    /**
+     * Double-buffered asynchronous patch renderer.
+     * - UI thread only ever reads `front` and swaps buffers on the main looper.
+     * - Background thread exclusively writes to `back` using the exact same optical pipeline.
+     * - Rapid scroll/animation updates coalesce into a single pending request so no backlog builds.
+     */
+    static final class AsyncPatchBuffer {
+        private static final class Request {
+            final Bitmap backdrop;
+            final int screenW, screenH, locX, locY;
+            final float viewW, viewH, cornerRadiusPx, bevelWidthPx, refractionHeightPx;
+            final float dispersionStrength, satFactor, specStrength, tintAlpha;
+            final int tintColor;
+            final boolean bevelRingOnly;
+            final WeakReference<View> anchorRef;
+
+            Request(View anchor, Bitmap backdrop, int screenW, int screenH, int locX, int locY,
+                    float viewW, float viewH, float cornerRadiusPx, float bevelWidthPx,
+                    float refractionHeightPx, float dispersionStrength, float satFactor,
+                    float specStrength, int tintColor, float tintAlpha, boolean bevelRingOnly) {
+                this.anchorRef = new WeakReference<>(anchor);
+                this.backdrop = backdrop;
+                this.screenW = screenW;
+                this.screenH = screenH;
+                this.locX = locX;
+                this.locY = locY;
+                this.viewW = viewW;
+                this.viewH = viewH;
+                this.cornerRadiusPx = cornerRadiusPx;
+                this.bevelWidthPx = bevelWidthPx;
+                this.refractionHeightPx = refractionHeightPx;
+                this.dispersionStrength = dispersionStrength;
+                this.satFactor = satFactor;
+                this.specStrength = specStrength;
+                this.tintColor = tintColor;
+                this.tintAlpha = tintAlpha;
+                this.bevelRingOnly = bevelRingOnly;
+            }
+        }
+
+        private Bitmap front;
+        private Bitmap back;
+        private boolean inFlight;
+        private Request pendingReq;
+
+        Bitmap getFront() {
+            return front;
+        }
+
+        void requestRender(
+                View anchor,
+                Bitmap backdrop,
+                int screenW,
+                int screenH,
+                int locX,
+                int locY,
+                float viewW,
+                float viewH,
+                float cornerRadiusPx,
+                float bevelWidthPx,
+                float refractionHeightPx,
+                float dispersionStrength,
+                float satFactor,
+                float specStrength,
+                int tintColor,
+                float tintAlpha,
+                boolean bevelRingOnly) {
+            if (backdrop == null || backdrop.isRecycled()) return;
+            Request req = new Request(anchor, backdrop, screenW, screenH, locX, locY,
+                    viewW, viewH, cornerRadiusPx, bevelWidthPx, refractionHeightPx,
+                    dispersionStrength, satFactor, specStrength, tintColor, tintAlpha, bevelRingOnly);
+            if (inFlight) {
+                pendingReq = req;
+                return;
+            }
+            dispatchOnUi(req);
+        }
+
+        private void dispatchOnUi(final Request req) {
+            inFlight = true;
+            final Bitmap targetBack = back;
+            back = null;
+            sRenderExecutor.execute(() -> {
+                Bitmap rendered = null;
+                try {
+                    rendered = renderRefractedInternal(
+                            req.backdrop, req.screenW, req.screenH, req.locX, req.locY,
+                            req.viewW, req.viewH, req.cornerRadiusPx, req.bevelWidthPx,
+                            req.refractionHeightPx, req.dispersionStrength, req.satFactor,
+                            req.specStrength, req.tintColor, req.tintAlpha, req.bevelRingOnly,
+                            targetBack);
+                } catch (Throwable ignored) {}
+                final Bitmap result = rendered;
+                sMainHandler.post(() -> {
+                    if (result != null) {
+                        Bitmap oldFront = front;
+                        front = result;
+                        back = (oldFront != null && oldFront != result) ? oldFront : null;
+                        View anchor = req.anchorRef.get();
+                        if (anchor != null && anchor.isAttachedToWindow()) {
+                            anchor.invalidate();
+                        }
+                    } else {
+                        back = targetBack;
+                    }
+                    inFlight = false;
+                    if (pendingReq != null) {
+                        Request next = pendingReq;
+                        pendingReq = null;
+                        dispatchOnUi(next);
+                    }
+                });
+            });
+        }
+    }
 
     private static Bitmap sActiveBackdrop;
     private static Bitmap sOverlayBackdrop;
@@ -185,12 +315,13 @@ final class LiquidGlassRenderer {
     }
 
     private static synchronized int[] getBackdropPixels(Bitmap backdrop) {
-        if (backdrop == null) return null;
+        if (backdrop == null || backdrop.isRecycled()) return null;
         int w = backdrop.getWidth(), h = backdrop.getHeight();
         if (sCachedBackdrop != backdrop || sCachedSrcPixels == null || sCachedSrcPixels.length != w * h) {
             sCachedBackdrop = backdrop;
-            sCachedSrcPixels = new int[w * h];
-            backdrop.getPixels(sCachedSrcPixels, 0, w, 0, 0, w, h);
+            int[] next = new int[w * h];
+            backdrop.getPixels(next, 0, w, 0, 0, w, h);
+            sCachedSrcPixels = next;
         }
         return sCachedSrcPixels;
     }
@@ -268,7 +399,7 @@ final class LiquidGlassRenderer {
             float tintAlpha,
             boolean bevelRingOnly,
             Bitmap reuse) {
-        if (backdrop == null || screenW <= 0 || screenH <= 0 || viewW <= 1f || viewH <= 1f) {
+        if (backdrop == null || backdrop.isRecycled() || screenW <= 0 || screenH <= 0 || viewW <= 1f || viewH <= 1f) {
             return null;
         }
         int srcW = backdrop.getWidth();
@@ -282,7 +413,7 @@ final class LiquidGlassRenderer {
         int bw = Math.max(16, Math.round(viewW * scale));
         int bh = Math.max(16, Math.round(viewH * scale));
 
-        Bitmap out = (reuse != null && reuse.getWidth() == bw && reuse.getHeight() == bh)
+        Bitmap out = (reuse != null && !reuse.isRecycled() && reuse.getWidth() == bw && reuse.getHeight() == bh)
                 ? reuse
                 : Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888);
 

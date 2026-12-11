@@ -129,9 +129,16 @@ final class WeatherService {
         }
     }
 
+    private static volatile String sLastCachedRaw = "";
+    private static volatile WeatherInfo sLastCachedInfo = null;
+    private final java.util.concurrent.atomic.AtomicBoolean inFlight = new java.util.concurrent.atomic.AtomicBoolean(false);
+
     static WeatherInfo getCached(LauncherStore store) {
         String raw = store.value("weather_cached_data", "");
         if (raw.isEmpty()) return null;
+        if (raw.equals(sLastCachedRaw) && sLastCachedInfo != null) {
+            return sLastCachedInfo;
+        }
         try {
             JSONObject obj = new JSONObject(raw);
             String city = obj.optString("city", "Local");
@@ -161,7 +168,10 @@ final class WeatherService {
                     ));
                 }
             }
-            return new WeatherInfo(city, cur, code, day, wind, max, min, text, emoji, unit, updated, list);
+            WeatherInfo parsed = new WeatherInfo(city, cur, code, day, wind, max, min, text, emoji, unit, updated, list);
+            sLastCachedRaw = raw;
+            sLastCachedInfo = parsed;
+            return parsed;
         } catch (Exception ignored) {
             return null;
         }
@@ -210,16 +220,36 @@ final class WeatherService {
             callback.onWeatherLoaded(cached);
         }
 
+        if (!force && !inFlight.compareAndSet(false, true)) {
+            return;
+        }
+        if (force) {
+            inFlight.set(true);
+        }
+
         worker.execute(() -> {
             try {
                 String unitPref = store.value("temp_unit", "c");
                 String unitSymbol = "f".equalsIgnoreCase(unitPref) ? "°F" : "°C";
                 String customCity = store.value("weather_custom_city", "").trim();
 
-                double lat = 0.0, lon = 0.0;
+                double lat = Double.NaN, lon = Double.NaN;
                 String cityName = "";
+                String cachedGeoKey = store.value("weather_geo_key", "");
+                if (cachedGeoKey.equals(customCity)) {
+                    String cLat = store.value("weather_geo_lat", "");
+                    String cLon = store.value("weather_geo_lon", "");
+                    String cCity = store.value("weather_geo_city", "");
+                    if (!cLat.isEmpty() && !cLon.isEmpty() && !cCity.isEmpty()) {
+                        try {
+                            lat = Double.parseDouble(cLat);
+                            lon = Double.parseDouble(cLon);
+                            cityName = cCity;
+                        } catch (Exception ignored) {}
+                    }
+                }
 
-                if (!customCity.isEmpty()) {
+                if (cityName.isEmpty() && !customCity.isEmpty()) {
                     String geoUrl = "https://geocoding-api.open-meteo.com/v1/search?name="
                             + URLEncoder.encode(customCity, "UTF-8") + "&count=1&language=en&format=json";
                     String geoJson = httpGet(geoUrl);
@@ -239,23 +269,30 @@ final class WeatherService {
                     try {
                         String ipJson = httpGet("https://freeipapi.com/api/json");
                         JSONObject ipObj = new JSONObject(ipJson);
-                        lat = ipObj.optDouble("latitude");
-                        lon = ipObj.optDouble("longitude");
+                        lat = ipObj.optDouble("latitude", Double.NaN);
+                        lon = ipObj.optDouble("longitude", Double.NaN);
                         cityName = ipObj.optString("cityName");
                     } catch (Exception e) {
                         try {
                             String ipJson = httpGet("https://ipapi.co/json/");
                             JSONObject ipObj = new JSONObject(ipJson);
-                            lat = ipObj.optDouble("latitude");
-                            lon = ipObj.optDouble("longitude");
+                            lat = ipObj.optDouble("latitude", Double.NaN);
+                            lon = ipObj.optDouble("longitude", Double.NaN);
                             cityName = ipObj.optString("city");
                         } catch (Exception ignored) {}
                     }
                 }
 
+                if (Double.isNaN(lat) || Double.isNaN(lon)) {
+                    throw new Exception("Unable to determine location");
+                }
                 if (cityName.isEmpty()) {
                     cityName = "Local";
                 }
+                store.set("weather_geo_key", customCity);
+                store.set("weather_geo_lat", String.valueOf(lat));
+                store.set("weather_geo_lon", String.valueOf(lon));
+                store.set("weather_geo_city", cityName);
 
                 String weatherUrl = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
                         + "&current_weather=true&daily=temperature_2m_max,temperature_2m_min,weathercode&timezone=auto"
@@ -323,6 +360,8 @@ final class WeatherService {
                         if (!closed) callback.onWeatherError(msg);
                     });
                 }
+            } finally {
+                inFlight.set(false);
             }
         });
     }
@@ -330,23 +369,26 @@ final class WeatherService {
     private static String httpGet(String urlStr) throws Exception {
         URL url = new URL(urlStr);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(6000);
-        conn.setReadTimeout(6000);
-        conn.setRequestProperty("User-Agent", "LumaHome/1.0");
-        int responseCode = conn.getResponseCode();
-        if (responseCode != 200) {
-            throw new Exception("HTTP " + responseCode);
+        try {
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setRequestProperty("User-Agent", "LumaHome/1.0");
+            int responseCode = conn.getResponseCode();
+            if (responseCode != 200) {
+                throw new Exception("HTTP " + responseCode);
+            }
+            try (BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                return sb.toString();
+            }
+        } finally {
+            conn.disconnect();
         }
-        BufferedReader reader = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
-        StringBuilder sb = new StringBuilder();
-        String line;
-        while ((line = reader.readLine()) != null) {
-            sb.append(line);
-        }
-        reader.close();
-        conn.disconnect();
-        return sb.toString();
     }
 
     void close() {

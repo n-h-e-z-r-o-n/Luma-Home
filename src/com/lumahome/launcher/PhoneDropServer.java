@@ -80,7 +80,7 @@ final class PhoneDropServer {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean phoneSeen = new AtomicBoolean(false);
     private final AtomicInteger sessionUploads = new AtomicInteger(0);
-    private final ExecutorService pool = Executors.newCachedThreadPool();
+    private final ExecutorService pool = Executors.newFixedThreadPool(6);
 
     private int[] wallpaperSize() {
         android.util.DisplayMetrics fallback=context.getResources().getDisplayMetrics();
@@ -224,7 +224,8 @@ final class PhoneDropServer {
         return "http://" + mdnsHostname + ":" + boundPort + "/?t=" + token;
     }
 
-    private void startNsdRegistration() {
+    private synchronized void startNsdRegistration() {
+        stopNsdRegistration();
         try {
             NsdManager mgr = (NsdManager) context.getSystemService(Context.NSD_SERVICE);
             if (mgr == null || boundPort <= 0) return;
@@ -244,7 +245,7 @@ final class PhoneDropServer {
         } catch (Throwable ignored) {}
     }
 
-    private void stopNsdRegistration() {
+    private synchronized void stopNsdRegistration() {
         try {
             if (nsdManager != null && nsdListener != null) {
                 nsdManager.unregisterService(nsdListener);
@@ -285,8 +286,9 @@ final class PhoneDropServer {
                 broadcastMdnsRecord(120);
 
                 byte[] buf = new byte[1536];
+                DatagramPacket pkt = new DatagramPacket(buf, buf.length);
                 while (mdnsRunning && running.get() && !sock.isClosed()) {
-                    DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                    pkt.setLength(buf.length);
                     sock.receive(pkt);
                     int len = pkt.getLength();
                     if (len < 12) continue;
@@ -456,7 +458,6 @@ final class PhoneDropServer {
 
     private void stopMdnsResponder() {
         mdnsRunning = false;
-        broadcastMdnsRecord(0); // RFC 6762 goodbye packet
         try {
             if (mdnsSocket != null) {
                 mdnsSocket.close();
@@ -676,8 +677,7 @@ final class PhoneDropServer {
                     sendJsonError(rawOut, "404 Not Found", "Not found");
                     return;
                 }
-                byte[] bytes = readFileBytes(f);
-                sendBytes(rawOut, "200 OK", "image/jpeg", bytes, "public, max-age=86400");
+                sendFile(rawOut, "200 OK", "image/jpeg", f, "public, max-age=86400");
                 return;
             }
 
@@ -981,6 +981,25 @@ final class PhoneDropServer {
 
     private static void sendBytes(OutputStream out, String status, String contentType, byte[] body, String cache) throws IOException {
         sendBytesInternal(out, status, contentType, body, cache, false);
+    }
+
+    private static void sendFile(OutputStream out, String status, String contentType, File file, String cache) throws IOException {
+        long len = file.length();
+        StringBuilder hdr = new StringBuilder(256);
+        hdr.append("HTTP/1.1 ").append(status).append("\r\n");
+        hdr.append("Content-Type: ").append(contentType).append("\r\n");
+        hdr.append("Content-Length: ").append(len).append("\r\n");
+        if (cache != null) hdr.append("Cache-Control: ").append(cache).append("\r\n");
+        hdr.append("Connection: close\r\n\r\n");
+        out.write(hdr.toString().getBytes(StandardCharsets.US_ASCII));
+        byte[] buf = new byte[16384];
+        try (FileInputStream fis = new FileInputStream(file)) {
+            int n;
+            while ((n = fis.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+        }
+        out.flush();
     }
 
     private static void sendBytesCors(OutputStream out, String status, String contentType, byte[] body, String cache) throws IOException {

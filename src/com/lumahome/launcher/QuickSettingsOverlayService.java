@@ -88,7 +88,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     private View panelCard;
     private View dimmerOverlayRoot;
     private boolean dimmerAttached;
-    private static android.graphics.Bitmap sLastExtractedBackdropRef;
+    private static java.lang.ref.WeakReference<android.graphics.Bitmap> sLastExtractedBackdropRef;
     private static int sCachedBackdropPrimary;
     private static int sCachedBackdropSecondary;
     private boolean overlayShowing;
@@ -322,7 +322,17 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                 med = host.getResources().getFont(host.getResources().getIdentifier("outfit_medium", "font", host.getPackageName()));
             } catch (Exception ignored) {}
         }
+        final java.util.concurrent.atomic.AtomicBoolean sfxClosed = new java.util.concurrent.atomic.AtomicBoolean(false);
+        Runnable closeSfx = () -> {
+            if (sfxClosed.compareAndSet(false, true)) {
+                sfx.close();
+            }
+        };
         final Dialog[] ref = new Dialog[]{dialog};
+        dialog.setOnDismissListener(d -> {
+            if (sFallbackDialog == d) sFallbackDialog = null;
+            closeSfx.run();
+        });
         Runnable dismissAction = () -> {
             if (ref[0] != null && ref[0].isShowing()) {
                 try {
@@ -330,7 +340,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                 } catch (Exception ignored) {}
             }
             sFallbackDialog = null;
-            sfx.close();
+            closeSfx.run();
         };
         View content = buildDashboardView(host, store, sfx, reg, med, dismissAction);
         applyViewSoundPolicy(content);
@@ -435,8 +445,8 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
         try {
             AccessibilityServiceInfo info = getServiceInfo();
             if (info == null) info = new AccessibilityServiceInfo();
-            info.flags |= AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS
-                    | AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
+            info.flags |= AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS;
+            info.flags &= ~AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS;
             setServiceInfo(info);
         } catch (Exception e) {
             android.util.Log.w(TAG, "Failed to update service info flags", e);
@@ -444,8 +454,11 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
         android.util.Log.i(TAG, "QuickSettingsOverlayService connected and filtering key events");
         handler.post(() -> {
             if (store == null) store = new LauncherStore(this);
-            ensureDimmerOverlayAttached();
-            applyDimmerAlpha(store.number("qs_brightness", 100), false);
+            int brightness = store.number("qs_brightness", 100);
+            if (brightness < 100) {
+                ensureDimmerOverlayAttached();
+                applyDimmerAlpha(brightness, false);
+            }
         });
     }
 
@@ -502,13 +515,12 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                             .setInterpolator(new DecelerateInterpolator(1.3f))
                             .withEndAction(() -> {
                                 if (dimmerOverlayRoot != null && dimmerOverlayRoot.getAlpha() <= 0.005f) {
-                                    dimmerOverlayRoot.setVisibility(View.GONE);
+                                    removeDimmerOverlay();
                                 }
                             })
                             .start();
                 } else {
-                    dimmerOverlayRoot.setAlpha(0f);
-                    dimmerOverlayRoot.setVisibility(View.GONE);
+                    removeDimmerOverlay();
                 }
             }
             return;
@@ -1301,6 +1313,9 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             volumeHudDismissing = false;
             volumeHudRoot = null;
             volumeHudPill = null;
+            volumeIconView = null;
+            volumeBarView = null;
+            volumeTextView = null;
             try {
                 windowManager.removeViewImmediate(rootToRemove);
             } catch (Exception ignored) {}
@@ -1321,6 +1336,9 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                     if (volumeHudRoot == rootToRemove) {
                         volumeHudRoot = null;
                         volumeHudPill = null;
+                        volumeIconView = null;
+                        volumeBarView = null;
+                        volumeTextView = null;
                     }
                     try {
                         windowManager.removeViewImmediate(rootToRemove);
@@ -1427,7 +1445,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
     }
 
     private static synchronized void extractBackdropSeeds(android.graphics.Bitmap wp) {
-        if (wp == null || wp.isRecycled() || sLastExtractedBackdropRef == wp) return;
+        if (wp == null || wp.isRecycled() || (sLastExtractedBackdropRef != null && sLastExtractedBackdropRef.get() == wp)) return;
         try {
             float ratio = Math.min(1f, 48f / Math.max(1, Math.max(wp.getWidth(), wp.getHeight())));
             int sw = Math.max(1, Math.round(wp.getWidth() * ratio));
@@ -1447,7 +1465,7 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             if (sample != wp) sample.recycle();
             sCachedBackdropPrimary = primary;
             sCachedBackdropSecondary = secondary;
-            sLastExtractedBackdropRef = wp;
+            sLastExtractedBackdropRef = new java.lang.ref.WeakReference<>(wp);
         } catch (Throwable ignored) {}
     }
 
@@ -1592,36 +1610,46 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             this.lens = new View(context) {
                 private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
                 private final RectF r = new RectF();
+                private final float sw = Math.max(1.5f, dp(context, 1.35f));
+                private int cachedW = -1, cachedH = -1, cachedAcc = 0;
+                private Shader fillShader, glossShader, strokeShader;
                 @Override
                 protected void onDraw(Canvas canvas) {
                     int vwPx = getWidth();
                     int vhPx = getHeight();
                     if (vwPx <= 0 || vhPx <= 0) return;
+                    if (vwPx != cachedW || vhPx != cachedH || accentColor != cachedAcc || fillShader == null) {
+                        cachedW = vwPx;
+                        cachedH = vhPx;
+                        cachedAcc = accentColor;
+                        int accRgb = accentColor & 0x00FFFFFF;
+                        fillShader = new LinearGradient(
+                                0f, 0f, vwPx, vhPx,
+                                new int[]{(0x2A << 24) | accRgb, 0x22FFFFFF, (0x18 << 24) | accRgb},
+                                new float[]{0f, 0.52f, 1f},
+                                Shader.TileMode.CLAMP);
+                        glossShader = new LinearGradient(
+                                0f, 0f, 0f, Math.max(1f, vhPx * 0.45f),
+                                0x1EFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP);
+                        strokeShader = new LinearGradient(
+                                0f, 0f, vwPx, vhPx,
+                                new int[]{0xD8FFFFFF, (0x88 << 24) | accRgb, 0x98FFFFFF},
+                                new float[]{0f, 0.55f, 1f},
+                                Shader.TileMode.CLAMP);
+                    }
                     r.set(0, 0, vwPx, vhPx);
                     float rad = Math.min(rx, Math.min(vwPx, vhPx) * 0.5f);
 
-                    int accRgb = accentColor & 0x00FFFFFF;
                     p.setStyle(Paint.Style.FILL);
-                    p.setShader(new LinearGradient(
-                            0f, 0f, vwPx, vhPx,
-                            new int[]{(0x2A << 24) | accRgb, 0x22FFFFFF, (0x18 << 24) | accRgb},
-                            new float[]{0f, 0.52f, 1f},
-                            Shader.TileMode.CLAMP));
+                    p.setShader(fillShader);
                     canvas.drawRoundRect(r, rad, rad, p);
 
-                    p.setShader(new LinearGradient(
-                            0f, 0f, 0f, Math.max(1f, vhPx * 0.45f),
-                            0x1EFFFFFF, 0x00FFFFFF, Shader.TileMode.CLAMP));
+                    p.setShader(glossShader);
                     canvas.drawRoundRect(r, rad, rad, p);
 
                     p.setStyle(Paint.Style.STROKE);
-                    float sw = Math.max(1.5f, dp(context, 1.35f));
                     p.setStrokeWidth(sw);
-                    p.setShader(new LinearGradient(
-                            0f, 0f, vwPx, vhPx,
-                            new int[]{0xD8FFFFFF, (0x88 << 24) | accRgb, 0x98FFFFFF},
-                            new float[]{0f, 0.55f, 1f},
-                            Shader.TileMode.CLAMP));
+                    p.setShader(strokeShader);
                     float inset = sw * 0.5f;
                     r.inset(inset, inset);
                     canvas.drawRoundRect(r, Math.max(0f, rad - inset), Math.max(0f, rad - inset), p);
@@ -1682,8 +1710,12 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             int iw = Math.max(1, Math.round(w));
             int ih = Math.max(1, Math.round(h));
             ViewGroup.LayoutParams lp = lens.getLayoutParams();
-            if (lp == null || lp.width != iw || lp.height != ih) {
+            if (lp == null) {
                 lens.setLayoutParams(new FrameLayout.LayoutParams(iw, ih));
+            } else if (lp.width != iw || lp.height != ih) {
+                lp.width = iw;
+                lp.height = ih;
+                lens.requestLayout();
             }
             lens.setTranslationX(x);
             lens.setTranslationY(y);
@@ -3033,7 +3065,8 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
             private final RectF rect = new RectF();
             private final int[] loc = new int[2];
             private final Matrix shaderMatrix = new Matrix();
-            private android.graphics.Bitmap refractedPatch;
+            private final LiquidGlassRenderer.AsyncPatchBuffer asyncBuf = new LiquidGlassRenderer.AsyncPatchBuffer();
+            private boolean hasRequested;
             private android.graphics.Bitmap lastBackdrop;
             private int lastX = Integer.MIN_VALUE, lastY = Integer.MIN_VALUE, lastW, lastH;
 
@@ -3083,25 +3116,27 @@ public final class QuickSettingsOverlayService extends AccessibilityService {
                     android.graphics.Bitmap backdrop = LiquidGlassRenderer.getOverlayBackdrop();
                     if (backdrop != null && anchor != null && screenW > 0 && screenH > 0) {
                         int iw = Math.round(rect.width()), ih = Math.round(rect.height());
-                        if (refractedPatch == null || lastBackdrop != backdrop
+                        if (!hasRequested || lastBackdrop != backdrop
                                 || Math.abs(loc[0] - lastX) > 2 || Math.abs(loc[1] - lastY) > 2
                                 || iw != lastW || ih != lastH) {
                             float bevelW = dp(context, "frosted".equals(style) ? 10f : 16f);
                             float refrH = dp(context, "frosted".equals(style) ? 20f : 36f);
                             float tintStr = "adaptive".equals(style) ? 0.42f : 0.28f;
-                            refractedPatch = LiquidGlassRenderer.renderRefractedBevelRing(
-                                    backdrop, screenW, screenH, loc[0], loc[1],
+                            asyncBuf.requestRender(
+                                    anchor, backdrop, screenW, screenH, loc[0], loc[1],
                                     rect.width(), rect.height(), radius, bevelW, refrH,
-                                    0.14f, 1.55f, 0.36f, adaptiveCol, tintStr, refractedPatch);
+                                    0.14f, 1.55f, 0.36f, adaptiveCol, tintStr, true);
+                            hasRequested = true;
                             lastBackdrop = backdrop;
                             lastX = loc[0];
                             lastY = loc[1];
                             lastW = iw;
                             lastH = ih;
                         }
-                        if (refractedPatch != null) {
+                        android.graphics.Bitmap frontPatch = asyncBuf.getFront();
+                        if (frontPatch != null) {
                             p.setAlpha("frosted".equals(style) ? 140 : 220);
-                            LiquidGlassRenderer.drawPatch(canvas, refractedPatch, rect, p);
+                            LiquidGlassRenderer.drawPatch(canvas, frontPatch, rect, p);
                             p.setAlpha(255);
                         }
                     }

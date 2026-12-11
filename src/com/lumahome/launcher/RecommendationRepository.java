@@ -53,6 +53,11 @@ final class RecommendationRepository {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Map<String, Feed> cache = new HashMap<>();
+    private final Map<String, List<Loaded>> inFlight = new HashMap<>();
+    private static final String[] PROJECTION = {
+            "package_name", "title", "intent_uri", "poster_art_uri",
+            "thumbnail_uri", "short_description", "long_description", "preview_video_uri"
+    };
     private volatile boolean closed;
 
     RecommendationRepository(Context context) { this.context=context.getApplicationContext(); }
@@ -70,37 +75,76 @@ final class RecommendationRepository {
     void load(String pkg, Loaded callback) {
         Feed known = cache.get(pkg);
         if (known != null) { callback.ready(known); return; }
+        List<Loaded> waiters = inFlight.get(pkg);
+        if (waiters != null) {
+            waiters.add(callback);
+            return;
+        }
+        waiters = new ArrayList<>();
+        waiters.add(callback);
+        inFlight.put(pkg, waiters);
         worker.execute(() -> {
             List<Item> items = new ArrayList<>();
             HashSet<String> actions = new HashSet<>();
             boolean blocked = false;
+            String basePkg = pkg.endsWith(".debug") ? pkg.substring(0, pkg.length() - 6) : pkg;
+            String[] selArgs = new String[] { basePkg, basePkg + ".debug" };
             for (String table : new String[] {"preview_program", "watch_next_program"}) {
-                try (Cursor cursor = context.getContentResolver().query(Uri.parse("content://android.media.tv/"+table),
-                        null, null, null, null)) {
+                Uri uri = Uri.parse("content://android.media.tv/" + table);
+                Cursor cursor = null;
+                try {
+                    try {
+                        cursor = context.getContentResolver().query(uri, PROJECTION, "package_name = ? OR package_name = ?", selArgs, null);
+                    } catch (IllegalArgumentException fallback) {
+                        cursor = context.getContentResolver().query(uri, PROJECTION, null, null, null);
+                    }
                     if (cursor == null) continue;
-                    int checked=0;
+                    int idxPkg = cursor.getColumnIndex("package_name");
+                    int idxTitle = cursor.getColumnIndex("title");
+                    int idxIntent = cursor.getColumnIndex("intent_uri");
+                    int idxPoster = cursor.getColumnIndex("poster_art_uri");
+                    int idxThumb = cursor.getColumnIndex("thumbnail_uri");
+                    int idxShort = cursor.getColumnIndex("short_description");
+                    int idxLong = cursor.getColumnIndex("long_description");
+                    int idxPreview = cursor.getColumnIndex("preview_video_uri");
+                    int checked = 0;
                     while (cursor.moveToNext() && checked++ < 400 && items.size() < 8) {
-                        String rowPkg = column(cursor, "package_name");
+                        String rowPkg = idxPkg < 0 ? "" : value(cursor, idxPkg);
                         if (!matchesPackage(pkg, rowPkg)) continue;
-                        String title = column(cursor,"title"), action=column(cursor,"intent_uri");
+                        String title = idxTitle < 0 ? "" : value(cursor, idxTitle);
+                        String action = idxIntent < 0 ? "" : value(cursor, idxIntent);
                         if (title.isEmpty() || action.isEmpty() || !actions.add(action)) continue;
-                        String art=column(cursor,"poster_art_uri"); if (art.isEmpty()) art=column(cursor,"thumbnail_uri");
-                        String description=column(cursor,"short_description");if(description.isEmpty())description=column(cursor,"long_description");
-                        Item item = new Item(rowPkg,title,description,art,action);
-                        item.preview=column(cursor,"preview_video_uri");
-                        if (item.intent()!=null) items.add(item);
+                        String art = idxPoster < 0 ? "" : value(cursor, idxPoster);
+                        if (art.isEmpty() && idxThumb >= 0) art = value(cursor, idxThumb);
+                        String description = idxShort < 0 ? "" : value(cursor, idxShort);
+                        if (description.isEmpty() && idxLong >= 0) description = value(cursor, idxLong);
+                        Item item = new Item(rowPkg, title, description, art, action);
+                        item.preview = idxPreview < 0 ? "" : value(cursor, idxPreview);
+                        if (item.intent() != null) items.add(item);
                     }
                 } catch (SecurityException e) {
                     blocked = true;
                     Log.w("LumaRec", "TV provider restricted reading table " + table + ": " + e.getMessage());
                 } catch (Exception e) {
                     Log.w("LumaRec", "Error reading table " + table + ": " + e.getMessage());
+                } finally {
+                    if (cursor != null) {
+                        try { cursor.close(); } catch (Exception ignored) {}
+                    }
                 }
             }
             Feed feed = new Feed(items, !items.isEmpty() ? "Ready · " + items.size() + " shared titles" : blocked
                     ? "This TV restricts recommendation access. The clock remains available."
                     : "No shared recommendations are available from this app on this TV.");
-            if (!closed) ui.post(() -> { if (!closed) { cache.put(pkg,feed); callback.ready(feed); } });
+            if (!closed) ui.post(() -> {
+                if (!closed) {
+                    cache.put(pkg, feed);
+                    List<Loaded> cbs = inFlight.remove(pkg);
+                    if (cbs != null) {
+                        for (Loaded cb : cbs) cb.ready(feed);
+                    }
+                }
+            });
         });
     }
     private static String column(Cursor c,String name) {int index=c.getColumnIndex(name);return index<0?"":value(c,index);}

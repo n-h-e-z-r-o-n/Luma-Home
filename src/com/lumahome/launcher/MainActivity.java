@@ -167,11 +167,25 @@ public final class MainActivity extends Activity {
     private PhoneDropServer.Listener phoneDropPanelListener;
     private Runnable phoneDropAddressUi;
     private boolean phoneDropActive;
+    private final java.util.concurrent.ExecutorService perfBgExecutor=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private long lastIdleResetMs=0L;
+    private Runnable drawerSearchDebounce;
     private final Runnable phoneDropNetworkTick=new Runnable(){
         @Override public void run(){
             if(!phoneDropActive || destroyed)return;
-            ensurePhoneDrop();
-            if(phoneDrop!=null && phoneDrop.refreshAddress() && phoneDropAddressUi!=null)phoneDropAddressUi.run();
+            final PhoneDropServer pd=phoneDrop;
+            if(pd!=null){
+                perfBgExecutor.execute(()->{
+                    boolean changed=pd.refreshAddress();
+                    if(changed && !destroyed){
+                        handler.post(()->{
+                            if(phoneDropActive && !destroyed && phoneDropAddressUi!=null) phoneDropAddressUi.run();
+                        });
+                    }
+                });
+            } else {
+                ensurePhoneDrop();
+            }
             handler.postDelayed(this,5000);
         }
     };
@@ -226,6 +240,7 @@ public final class MainActivity extends Activity {
             if(intent!=null && intent.getData()!=null) {
                 String pkg=intent.getData().getSchemeSpecificPart();
                 if(catalog!=null && pkg!=null) catalog.invalidate(pkg);
+                if(pkg!=null) IconStylingEngine.invalidatePackage(pkg);
             }
             dirty=true;
         }
@@ -345,7 +360,7 @@ public final class MainActivity extends Activity {
         cachedFeatheredBlurKey="";
         treatedFrostedShader=null;
         wallpaperImageView=null; if(weatherService!=null){weatherService.close();weatherService=null;}
-        destroyed=true; stopPhoneDrop(); stopSpringStages(); dismissIdleClock(); closeBlade(); paletteWorker.shutdownNow(); handler.removeCallbacksAndMessages(null);
+        destroyed=true; stopPhoneDrop(); stopSpringStages(); dismissIdleClock(); closeBlade(); paletteWorker.shutdownNow(); perfBgExecutor.shutdownNow(); handler.removeCallbacksAndMessages(null);
         unregisterReceiver(packageChanges); if(sfx!=null)sfx.close(); images.close(); recommendations.close(); super.onDestroy();
     }
     private void noteNavKey(int key,KeyEvent event) {
@@ -366,24 +381,30 @@ public final class MainActivity extends Activity {
     }
     private void applyViewSoundPolicy(View v) {
         if(v==null) return;
-        boolean allowStock=!muteSystem();
-        v.setSoundEffectsEnabled(allowStock);
+        applyViewSoundPolicy(v, !muteSystem());
+    }
+    private void applyViewSoundPolicy(View v, boolean allowStock) {
+        if(v==null) return;
+        if(v.isSoundEffectsEnabled()!=allowStock) v.setSoundEffectsEnabled(allowStock);
         if(v instanceof ViewGroup) {
             ViewGroup vg=(ViewGroup)v;
-            for(int i=0;i<vg.getChildCount();i++) applyViewSoundPolicy(vg.getChildAt(i));
+            for(int i=0;i<vg.getChildCount();i++) applyViewSoundPolicy(vg.getChildAt(i), allowStock);
         }
     }
     private void syncSystemSoundMuting() {
+        boolean allowStock=!muteSystem();
+        boolean walkedDecor=false;
         if(getWindow()!=null && getWindow().getDecorView()!=null) {
-            applyViewSoundPolicy(getWindow().getDecorView());
+            applyViewSoundPolicy(getWindow().getDecorView(), allowStock);
+            walkedDecor=true;
         }
         if(activeBlade!=null && activeBlade.getWindow()!=null && activeBlade.getWindow().getDecorView()!=null) {
-            applyViewSoundPolicy(activeBlade.getWindow().getDecorView());
+            applyViewSoundPolicy(activeBlade.getWindow().getDecorView(), allowStock);
         }
         if(idleClockDialog!=null && idleClockDialog.getWindow()!=null && idleClockDialog.getWindow().getDecorView()!=null) {
-            applyViewSoundPolicy(idleClockDialog.getWindow().getDecorView());
+            applyViewSoundPolicy(idleClockDialog.getWindow().getDecorView(), allowStock);
         }
-        if(root!=null) applyViewSoundPolicy(root);
+        if(!walkedDecor && root!=null) applyViewSoundPolicy(root, allowStock);
     }
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         if(event!=null && handleRemoteSettingsKey(event))return true;
@@ -596,35 +617,43 @@ public final class MainActivity extends Activity {
     private void sortAppsList(List<AppCatalog.App> list) {
         if (list == null || list.isEmpty()) return;
         String mode = store.value("drawer_sort", "alpha");
+        Map<String, String> names = new HashMap<>(list.size() * 2);
+        for (AppCatalog.App app : list) names.put(app.pkg, name(app.pkg));
         if ("frequent".equals(mode)) {
+            Map<String, Integer> counts = new HashMap<>(list.size() * 2);
+            for (AppCatalog.App app : list) counts.put(app.pkg, store.launchCount(app.pkg));
             Collections.sort(list, (a, b) -> {
-                int ca = store.launchCount(a.pkg);
-                int cb = store.launchCount(b.pkg);
+                int ca = counts.get(a.pkg);
+                int cb = counts.get(b.pkg);
                 if (cb != ca) return Integer.compare(cb, ca);
-                return name(a.pkg).compareToIgnoreCase(name(b.pkg));
+                return names.get(a.pkg).compareToIgnoreCase(names.get(b.pkg));
             });
         } else if ("recent".equals(mode)) {
             List<String> recents = store.list("recent_apps");
+            Map<String, Integer> order = new HashMap<>(recents.size() * 2);
+            for (int i = 0; i < recents.size(); i++) order.putIfAbsent(recents.get(i), i);
             Collections.sort(list, (a, b) -> {
-                int ia = recents.indexOf(a.pkg);
-                int ib = recents.indexOf(b.pkg);
-                if (ia >= 0 && ib >= 0) return Integer.compare(ia, ib);
-                if (ia >= 0) return -1;
-                if (ib >= 0) return 1;
-                return name(a.pkg).compareToIgnoreCase(name(b.pkg));
+                Integer ia = order.get(a.pkg);
+                Integer ib = order.get(b.pkg);
+                if (ia != null && ib != null) return Integer.compare(ia, ib);
+                if (ia != null) return -1;
+                if (ib != null) return 1;
+                return names.get(a.pkg).compareToIgnoreCase(names.get(b.pkg));
             });
         } else if ("custom".equals(mode)) {
             List<String> custom = store.list("custom_drawer_order");
+            Map<String, Integer> order = new HashMap<>(custom.size() * 2);
+            for (int i = 0; i < custom.size(); i++) order.putIfAbsent(custom.get(i), i);
             Collections.sort(list, (a, b) -> {
-                int ia = custom.indexOf(a.pkg);
-                int ib = custom.indexOf(b.pkg);
-                if (ia >= 0 && ib >= 0) return Integer.compare(ia, ib);
-                if (ia >= 0) return -1;
-                if (ib >= 0) return 1;
-                return name(a.pkg).compareToIgnoreCase(name(b.pkg));
+                Integer ia = order.get(a.pkg);
+                Integer ib = order.get(b.pkg);
+                if (ia != null && ib != null) return Integer.compare(ia, ib);
+                if (ia != null) return -1;
+                if (ib != null) return 1;
+                return names.get(a.pkg).compareToIgnoreCase(names.get(b.pkg));
             });
         } else {
-            Collections.sort(list, (a, b) -> name(a.pkg).compareToIgnoreCase(name(b.pkg)));
+            Collections.sort(list, (a, b) -> names.get(a.pkg).compareToIgnoreCase(names.get(b.pkg)));
         }
     }
     private void refreshApps() {
@@ -1410,8 +1439,8 @@ public final class MainActivity extends Activity {
                 float sh=Math.max(0.85f,sheenMultiplier());
                 int dx = Math.abs(patchState.locX - loc[0]);
                 int dy = Math.abs(patchState.locY - loc[1]);
-                boolean posChanged = patchState.patch == null || (dx > 12 || dy > 12);
-                boolean sizeOrStyleChanged = patchState.patch == null || !frostedBackdropKey.equals(patchState.key)
+                boolean posChanged = !patchState.hasRequested || (dx > 12 || dy > 12);
+                boolean sizeOrStyleChanged = !patchState.hasRequested || !frostedBackdropKey.equals(patchState.key)
                         || patchState.w != iw || patchState.h != ih || Math.abs(patchState.rad - rad) > 0.5f
                         || patchState.frost != frost || Math.abs(patchState.sheen - sh) > 0.01f;
                 boolean needRender = sizeOrStyleChanged || (posChanged && !isBladeActive);
@@ -1421,16 +1450,18 @@ public final class MainActivity extends Activity {
                     int tintCol=themed(0xFF171114,0xFF0E1725);
                     float tintA=Math.min(0.68f,frost/145f);
                     float spec=Math.min(0.95f,0.42f*sh);
-                    patchState.patch=LiquidGlassRenderer.renderRefractedBevelRing(
-                            liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
+                    patchState.asyncBuf.requestRender(
+                            anchor,liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
                             r.width(),r.height(),rad,bevelW,refrH,
-                            0.16f,1.65f,spec,tintCol,tintA,patchState.patch);
+                            0.16f,1.65f,spec,tintCol,tintA,true);
+                    patchState.hasRequested=true;
                     patchState.key=frostedBackdropKey;
                     patchState.locX=loc[0]; patchState.locY=loc[1]; patchState.w=iw; patchState.h=ih; patchState.rad=rad;
                     patchState.frost=frost; patchState.sheen=sh;
                 }
-                if(patchState.patch!=null) {
-                    LiquidGlassRenderer.drawPatch(c,patchState.patch,r,p);
+                android.graphics.Bitmap frontPatch=patchState.asyncBuf.getFront();
+                if(frontPatch!=null) {
+                    LiquidGlassRenderer.drawPatch(c,frontPatch,r,p);
                 }
             }
             @Override public void setAlpha(int a) { p.setAlpha(a); }
@@ -1448,7 +1479,8 @@ public final class MainActivity extends Activity {
     private final android.graphics.RectF scratchStrokeRect = new android.graphics.RectF();
 
     private static final class LiquidPatchState {
-        android.graphics.Bitmap patch;
+        final LiquidGlassRenderer.AsyncPatchBuffer asyncBuf = new LiquidGlassRenderer.AsyncPatchBuffer();
+        boolean hasRequested;
         String key="";
         int locX, locY, w, h, frost;
         float rad, sheen;
@@ -1489,8 +1521,8 @@ public final class MainActivity extends Activity {
             float sh=sheenMultiplier();
             int dx = Math.abs(state.locX - loc[0]);
             int dy = Math.abs(state.locY - loc[1]);
-            boolean posChanged = state.patch == null || (dx > 12 || dy > 12);
-            boolean sizeOrStyleChanged = state.patch == null || !frostedBackdropKey.equals(state.key)
+            boolean posChanged = !state.hasRequested || (dx > 12 || dy > 12);
+            boolean sizeOrStyleChanged = !state.hasRequested || !frostedBackdropKey.equals(state.key)
                     || state.w != iw || state.h != ih || Math.abs(state.rad - rad) > 0.5f
                     || state.frost != frost || Math.abs(state.sheen - sh) > 0.01f;
             boolean needRender = sizeOrStyleChanged || (posChanged && !isBladeActive);
@@ -1501,23 +1533,18 @@ public final class MainActivity extends Activity {
                 int tintCol=themed(0xFF171114,0xFF0E1725);
                 float tintA=Math.min(0.68f,frost/145f);
                 float spec=Math.min(0.95f,0.42f*sh);
-                if(hasPhoto) {
-                    state.patch=LiquidGlassRenderer.renderRefractedPatch(
-                            liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
-                            r.width(),r.height(),effRad,bevelW,refrH,
-                            0.14f,1.65f,spec,tintCol,tintA,state.patch);
-                } else {
-                    state.patch=LiquidGlassRenderer.renderRefractedBevelRing(
-                            liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
-                            r.width(),r.height(),effRad,bevelW,refrH,
-                            0.14f,1.65f,spec,tintCol,tintA,state.patch);
-                }
+                state.asyncBuf.requestRender(
+                        anchor,liquidBackdrop,screenWidth,screenHeight,loc[0],loc[1],
+                        r.width(),r.height(),effRad,bevelW,refrH,
+                        0.14f,1.65f,spec,tintCol,tintA,!hasPhoto);
+                state.hasRequested=true;
                 state.key=frostedBackdropKey;
                 state.locX=loc[0]; state.locY=loc[1]; state.w=iw; state.h=ih; state.rad=rad;
                 state.frost=frost; state.sheen=sh;
             }
-            if(state.patch!=null) {
-                LiquidGlassRenderer.drawPatch(c,state.patch,r,p);
+            android.graphics.Bitmap frontPatch=state.asyncBuf.getFront();
+            if(frontPatch!=null) {
+                LiquidGlassRenderer.drawPatch(c,frontPatch,r,p);
             }
         } else if(!isGlass && frostedShader!=null && frostedBackdrop!=null) {
             anchor.getLocationOnScreen(loc);
@@ -1796,8 +1823,8 @@ public final class MainActivity extends Activity {
                         int iw=Math.round(r.width()), ih=Math.round(r.height());
                         int dx=Math.abs(patchState.locX-loc[0]);
                         int dy=Math.abs(patchState.locY-loc[1]);
-                        boolean posChanged=patchState.patch==null || (dx>8 || dy>8);
-                        boolean styleChanged=patchState.patch==null || !activeKey.equals(patchState.key)
+                        boolean posChanged=!patchState.hasRequested || (dx>8 || dy>8);
+                        boolean styleChanged=!patchState.hasRequested || !activeKey.equals(patchState.key)
                                 || patchState.w!=iw || patchState.h!=ih || Math.abs(patchState.rad-rad)>0.5f
                                 || patchState.frost!=frost || Math.abs(patchState.sheen-dockSh)>0.01f;
                         if(styleChanged || (posChanged && !isBladeActive)) {
@@ -1805,17 +1832,19 @@ public final class MainActivity extends Activity {
                             float refrH=Math.max(px(16f),Math.min(r.height()*0.34f,px(40f)));
                             int tintCol=themed(0xFF171114,0xFF0E1725);
                             float spec=Math.min(0.95f,0.46f*dockSh);
-                            patchState.patch=LiquidGlassRenderer.renderRefractedBevelRing(
-                                    dockSrc,screenWidth,screenHeight,loc[0],loc[1],
+                            patchState.asyncBuf.requestRender(
+                                    anchor,dockSrc,screenWidth,screenHeight,loc[0],loc[1],
                                     r.width(),r.height(),rad,bevelW,refrH,
-                                    0.16f,1.55f,spec,tintCol,0f,patchState.patch);
+                                    0.16f,1.55f,spec,tintCol,0f,true);
+                            patchState.hasRequested=true;
                             patchState.key=activeKey;
                             patchState.locX=loc[0]; patchState.locY=loc[1];
                             patchState.w=iw; patchState.h=ih; patchState.rad=rad;
                             patchState.frost=frost; patchState.sheen=dockSh;
                         }
-                        if(patchState.patch!=null) {
-                            LiquidGlassRenderer.drawPatch(c,patchState.patch,r,p);
+                        android.graphics.Bitmap frontPatch=patchState.asyncBuf.getFront();
+                        if(frontPatch!=null) {
+                            LiquidGlassRenderer.drawPatch(c,frontPatch,r,p);
                         }
                     }
                 } else if(!isGlass && !isSolid && anchor!=null && screenWidth>0 && screenHeight>0) {
@@ -3755,6 +3784,8 @@ public final class MainActivity extends Activity {
         final int endS = targetSecondary;
         final android.animation.ArgbEvaluator evaluator = new android.animation.ArgbEvaluator();
 
+        final boolean isWallpaperTheme = "wallpaper".equals(store.value("theme","wallpaper"));
+        final boolean liveGlass = liveGlassTransition();
         ambientAnimator=android.animation.ValueAnimator.ofFloat(0f, 1f);
         ambientAnimator.setDuration(focusDuration(360));
         ambientAnimator.setInterpolator(new android.view.animation.DecelerateInterpolator(1.4f));
@@ -3772,14 +3803,12 @@ public final class MainActivity extends Activity {
             if(isBladeActive) {
                 updateStageAmbientColors(false);
             }
-            if("wallpaper".equals(store.value("theme","wallpaper"))) {
+            if(isWallpaperTheme) {
                 wallpaperSeed=ambientColor;
                 if(dockBar!=null) dockBar.invalidate();
-                if(activeBladeBox!=null) activeBladeBox.invalidate();
-                if(activeBladeAdapter!=null) activeBladeAdapter.notifyDataSetChanged();
-                if(activeBladeList!=null) activeBladeList.invalidateViews();
+                if(isBladeActive && activeBladeBox!=null) activeBladeBox.invalidate();
             }
-            if(liveGlassTransition()) {
+            if(liveGlass) {
                 long now=android.os.SystemClock.uptimeMillis();
                 if(now-lastAmbientLiveUpdate>=45) {
                     lastAmbientLiveUpdate=now;
@@ -3788,9 +3817,17 @@ public final class MainActivity extends Activity {
             }
         });
         ambientAnimator.addListener(new android.animation.AnimatorListenerAdapter() {
+            private boolean cancelled;
+            @Override public void onAnimationCancel(android.animation.Animator animation) {
+                cancelled = true;
+            }
             @Override public void onAnimationEnd(android.animation.Animator animation) {
-                if(!liveGlassTransition()) {
+                if(!cancelled && !liveGlass) {
                     refreshAmbientBackdropLive();
+                }
+                if(!cancelled && isWallpaperTheme && isBladeActive) {
+                    if(activeBladeAdapter!=null) activeBladeAdapter.notifyDataSetChanged();
+                    if(activeBladeList!=null) activeBladeList.invalidateViews();
                 }
             }
         });
@@ -4210,12 +4247,21 @@ public final class MainActivity extends Activity {
         FrameLayout hero=new FrameLayout(this);heroPanel=hero;
         FrameLayout scenery=new FrameLayout(this) {
             private final android.graphics.Paint mask=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.PorterDuffXfermode xfer=new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN);
+            private android.graphics.LinearGradient maskShader;
+            private int lastMaskH=-1;
+            { mask.setXfermode(xfer); }
             @Override public void draw(android.graphics.Canvas canvas) {
-                int layer=canvas.saveLayer(0,0,getWidth(),getHeight(),null);
+                int w=getWidth(), h=getHeight();
+                if(w<=0 || h<=0) return;
+                if(maskShader==null || lastMaskH!=h) {
+                    lastMaskH=h;
+                    maskShader=new android.graphics.LinearGradient(0,Math.max(0,h-px(320)),0,h,Color.BLACK,Color.TRANSPARENT,android.graphics.Shader.TileMode.CLAMP);
+                    mask.setShader(maskShader);
+                }
+                int layer=canvas.saveLayer(0,0,w,h,null);
                 super.draw(canvas);
-                mask.setShader(new android.graphics.LinearGradient(0,Math.max(0,getHeight()-px(320)),0,getHeight(),Color.BLACK,Color.TRANSPARENT,android.graphics.Shader.TileMode.CLAMP));
-                mask.setXfermode(new android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN));
-                canvas.drawRect(0,0,getWidth(),getHeight(),mask);canvas.restoreToCount(layer);
+                canvas.drawRect(0,0,w,h,mask);canvas.restoreToCount(layer);
             }
         };
         scenery.setBackgroundColor(0xFF090909);hero.addView(scenery,new FrameLayout.LayoutParams(-1,-1));
@@ -4447,7 +4493,14 @@ public final class MainActivity extends Activity {
         FrameLayout grid=new FrameLayout(this);grid.setClipChildren(false);grid.setClipToPadding(false);drawerPage.addView(grid,new LinearLayout.LayoutParams(-1,-2));
         filter.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence value,int start,int before,int count){search=value.toString();populateDrawer(grid,filter);}
+            public void onTextChanged(CharSequence value,int start,int before,int count){
+                search=value.toString();
+                if(drawerSearchDebounce!=null) handler.removeCallbacks(drawerSearchDebounce);
+                drawerSearchDebounce=()->{
+                    if(!destroyed && drawer && grid.isAttachedToWindow()) populateDrawer(grid,filter);
+                };
+                handler.postDelayed(drawerSearchDebounce, 140L);
+            }
             public void afterTextChanged(Editable value){}
         });
         views.put("search",filter);views.put("drawer.home",homeBtn);views.put("drawer.settings",settingsBtn);filter.setNextFocusUpId(filter.getId());populateDrawer(grid,filter);
@@ -4762,54 +4815,59 @@ public final class MainActivity extends Activity {
         return "Default ("+glowColorModeName()+")";
     }
     private Drawable iconGlowDrawable(int color,boolean oval,float baseRadiusPx,float spreadPx,int intensityPct) {
+        final android.graphics.RadialGradient cachedShader;
+        if (color != 0) {
+            float[] hsv=new float[3];
+            Color.colorToHSV(color,hsv);
+            boolean achromatic=hsv[1]<0.08f;
+            hsv[1]=achromatic?0f:Math.min(1f,Math.max(0.75f,hsv[1]*1.3f));
+            hsv[2]=1.0f;
+            int vivid=Color.HSVToColor(hsv);
+            int vr=(vivid>>16)&0xFF, vg=(vivid>>8)&0xFF, vb=vivid&0xFF;
+            float k=Math.max(0.12f,Math.min(1.25f,intensityPct/80f));
+            int aInner=Math.min(255,Math.round(245*k));
+            int aRim=Math.min(255,Math.round(230*k));
+            int aBloom=Math.min(255,Math.round(175*k));
+            int aSoft=Math.min(255,Math.round(82*k));
+            int cInner=Color.argb(aInner,Math.min(255,vr+65),Math.min(255,vg+65),Math.min(255,vb+65));
+            int cRim=Color.argb(aRim,Math.min(255,vr+40),Math.min(255,vg+40),Math.min(255,vb+40));
+            int cBloom=Color.argb(aBloom,vr,vg,vb);
+            int cSoft=Color.argb(aSoft,vr,vg,vb);
+            int cEdge=0x00000000;
+            float denom=Math.max(1f,(baseRadiusPx+spreadPx)*1.15f);
+            float rimStop=Math.max(0.25f,Math.min(0.80f,(baseRadiusPx*1.08f)/denom));
+            float rem=1.0f-rimStop;
+            cachedShader=new android.graphics.RadialGradient(0f,0f,1f,
+                    new int[]{cInner,cRim,cBloom,cSoft,cEdge},
+                    new float[]{0.0f,rimStop,rimStop+rem*0.30f,rimStop+rem*0.66f,1.0f},
+                    android.graphics.Shader.TileMode.CLAMP);
+        } else {
+            cachedShader=null;
+        }
+        final float roundRad=px(34);
         return new Drawable() {
             private final android.graphics.Paint paint=new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
             private final android.graphics.Matrix matrix=new android.graphics.Matrix();
+            private final android.graphics.RectF rf=new android.graphics.RectF();
             @Override public void draw(android.graphics.Canvas canvas) {
-                if(color==0) return;
+                if(cachedShader==null) return;
                 android.graphics.Rect bounds=getBounds();
                 float cx=bounds.exactCenterX();
                 float cy=bounds.exactCenterY();
                 float rx=bounds.width()/2f;
                 float ry=bounds.height()/2f;
                 if(rx<=0||ry<=0) return;
-                float[] hsv=new float[3];
-                Color.colorToHSV(color,hsv);
-                boolean achromatic=hsv[1]<0.08f;
-                hsv[1]=achromatic?0f:Math.min(1f,Math.max(0.75f,hsv[1]*1.3f));
-                hsv[2]=1.0f;
-                int vivid=Color.HSVToColor(hsv);
-                int vr=(vivid>>16)&0xFF, vg=(vivid>>8)&0xFF, vb=vivid&0xFF;
-                float k=Math.max(0.12f,Math.min(1.25f,intensityPct/80f));
-                int aInner=Math.min(255,Math.round(245*k));
-                int aRim=Math.min(255,Math.round(230*k));
-                int aBloom=Math.min(255,Math.round(175*k));
-                int aSoft=Math.min(255,Math.round(82*k));
-                int cInner=Color.argb(aInner,Math.min(255,vr+65),Math.min(255,vg+65),Math.min(255,vb+65));
-                int cRim=Color.argb(aRim,Math.min(255,vr+40),Math.min(255,vg+40),Math.min(255,vb+40));
-                int cBloom=Color.argb(aBloom,vr,vg,vb);
-                int cSoft=Color.argb(aSoft,vr,vg,vb);
-                int cEdge=0x00000000;
-
-                float denom=Math.max(1f,(baseRadiusPx+spreadPx)*1.15f);
-                float rimStop=Math.max(0.25f,Math.min(0.80f,(baseRadiusPx*1.08f)/denom));
-                float rem=1.0f-rimStop;
-
-                android.graphics.RadialGradient shader=new android.graphics.RadialGradient(0f,0f,1f,
-                        new int[]{cInner,cRim,cBloom,cSoft,cEdge},
-                        new float[]{0.0f,rimStop,rimStop+rem*0.30f,rimStop+rem*0.66f,1.0f},
-                        android.graphics.Shader.TileMode.CLAMP);
                 matrix.reset();
                 matrix.setScale(rx,ry);
                 matrix.postTranslate(cx,cy);
-                shader.setLocalMatrix(matrix);
-                paint.setShader(shader);
+                cachedShader.setLocalMatrix(matrix);
+                paint.setShader(cachedShader);
 
                 if(oval) {
                     canvas.drawRect(bounds,paint);
                 } else {
-                    android.graphics.RectF rf=new android.graphics.RectF(bounds);
-                    canvas.drawRoundRect(rf,px(34),px(34),paint);
+                    rf.set(bounds);
+                    canvas.drawRoundRect(rf,roundRad,roundRad,paint);
                 }
             }
             @Override public void setAlpha(int alpha) { paint.setAlpha(alpha); }
@@ -11750,8 +11808,11 @@ public final class MainActivity extends Activity {
         }
     }
     private void resetIdleTimer() {
-        handler.removeCallbacks(idleClockTrigger);
         if(destroyed || store==null) return;
+        long now=android.os.SystemClock.uptimeMillis();
+        if(now-lastIdleResetMs<2000L) return;
+        lastIdleResetMs=now;
+        handler.removeCallbacks(idleClockTrigger);
         int min=store.number("idle_clock_minutes",30);
         if(min>0 && hasWindowFocus() && (idleClockDialog==null || !idleClockDialog.isShowing())) {
             handler.postDelayed(idleClockTrigger,min*60000L);

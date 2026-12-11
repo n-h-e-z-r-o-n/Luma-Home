@@ -190,7 +190,8 @@ final class UiSoundEngine {
     }
 
     void playFocus(View target, int screenWidth, int direction) {
-        if (!enabled()) return;
+        String activePack = pack();
+        if (PACK_NONE.equals(activePack)) return;
         long now = SystemClock.uptimeMillis();
         if (now - lastFocusPlayMs < 34L) return;
 
@@ -208,19 +209,21 @@ final class UiSoundEngine {
             glideStep = 0;
         }
         lastFocusPlayMs = now;
-        playInternal(pack(), ROLE_FOCUS, computePan(target, screenWidth), rate, 0.36f, -1);
+        playInternal(activePack, ROLE_FOCUS, computePan(target, screenWidth), rate, 0.36f, -1);
     }
 
     void playSelect(View target, int screenWidth) {
-        if (!enabled()) return;
+        String activePack = pack();
+        if (PACK_NONE.equals(activePack)) return;
         glideStep = 0;
-        playInternal(pack(), ROLE_SELECT, computePan(target, screenWidth), 1.0f, 0.44f, -1);
+        playInternal(activePack, ROLE_SELECT, computePan(target, screenWidth), 1.0f, 0.44f, -1);
     }
 
     void playSelectAtPan(float pan01) {
-        if (!enabled()) return;
+        String activePack = pack();
+        if (PACK_NONE.equals(activePack)) return;
         glideStep = 0;
-        playInternal(pack(), ROLE_SELECT, pan01, 1.0f, 0.44f, -1);
+        playInternal(activePack, ROLE_SELECT, pan01, 1.0f, 0.44f, -1);
     }
 
     void playBack() {
@@ -342,6 +345,10 @@ final class UiSoundEngine {
             File dir = new File(context.getCacheDir(), "luma_sfx_v2");
             if (!dir.exists()) dir.mkdirs();
             int[] ids = new int[ROLE_COUNT];
+            synchronized (lock) {
+                if (closed) return;
+                soundIds.put(packId, ids);
+            }
             for (int r = 0; r < ROLE_COUNT; r++) {
                 if (closed) return;
                 File wav = new File(dir, packId + "_" + r + ".wav");
@@ -349,17 +356,24 @@ final class UiSoundEngine {
                     short[] pcm = synthesize(packId, r);
                     writeWav(wav, pcm);
                 }
-                ids[r] = pool.load(wav.getAbsolutePath(), 1);
+                int sid = pool.load(wav.getAbsolutePath(), 1);
+                synchronized (lock) {
+                    ids[r] = sid;
+                }
             }
+            java.util.List<Integer> toUnload;
             synchronized (lock) {
                 if (closed) return;
-                soundIds.put(packId, ids);
-                evictExcessPacksLocked(packId);
+                toUnload = evictExcessPacksLocked(packId);
+            }
+            for (int sid : toUnload) {
+                try { pool.unload(sid); } catch (Exception ignored) {}
             }
         } catch (Exception ignored) {}
     }
 
-    private void evictExcessPacksLocked(String keepPack) {
+    private java.util.List<Integer> evictExcessPacksLocked(String keepPack) {
+        java.util.List<Integer> toUnload = new java.util.ArrayList<>();
         String activePack = rawPack();
         while (soundIds.size() > MAX_LOADED_PACKS) {
             String victim = null;
@@ -376,11 +390,12 @@ final class UiSoundEngine {
                 for (int sid : oldIds) {
                     if (sid != 0) {
                         loadedSampleIds.remove(sid);
-                        try { pool.unload(sid); } catch (Exception ignored) {}
+                        toUnload.add(sid);
                     }
                 }
             }
         }
+        return toUnload;
     }
 
     private static short[] synthesize(String pack, int role) {
